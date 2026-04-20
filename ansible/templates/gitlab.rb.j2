@@ -1,0 +1,232 @@
+################################################################################
+# /etc/gitlab/gitlab.rb — Helix Stax GitLab CE configuration
+# Managed by Ansible. Manual edits will be overwritten.
+# Generated: {{ ansible_date_time.iso8601 }}
+# Host: {{ inventory_hostname }} ({{ ansible_host }})
+#
+# SECURITY POSTURE:
+#   - nginx and registry_nginx bound to 127.0.0.1 only (cloudflared on loopback)
+#   - Prometheus bound to 127.0.0.1:9090 (cluster scrapes via tunnel)
+#   - All bundled exporters and non-essential services disabled
+#   - OmniAuth/OIDC block stubbed; wire real client_id/secret in P9
+#   - No secrets hardcoded — all sensitive values from Ansible vars at render-time
+################################################################################
+
+# ==============================================================================
+# External URL (must match Cloudflare tunnel hostname)
+# GitLab uses this to generate clone URLs, OAuth callbacks, and asset paths.
+# Cloudflare terminates TLS — nginx listens on plain HTTP over loopback.
+# ==============================================================================
+external_url '{{ gitlab_external_url }}'
+
+# ==============================================================================
+# nginx — bundled reverse proxy
+# CRITICAL: listen_addresses = ['127.0.0.1'] — cloudflared reaches over loopback.
+# Do NOT add 0.0.0.0 here; that would expose GitLab HTTP to the public interface.
+# ==============================================================================
+nginx['listen_port'] = {{ gitlab_nginx_listen_port }}
+nginx['listen_https'] = false
+nginx['listen_addresses'] = ['127.0.0.1']
+nginx['proxy_set_headers'] = {
+  'Host'              => '$http_host',
+  'X-Real-IP'         => '$remote_addr',
+  'X-Forwarded-For'   => '$proxy_add_x_forwarded_for',
+  'X-Forwarded-Proto' => 'https',
+  'X-Forwarded-Ssl'   => 'on'
+}
+# Disable redirect loop: nginx must NOT redirect http -> https internally
+# (Cloudflare already sent the request over HTTPS to the user)
+nginx['redirect_http_to_https'] = false
+
+# ==============================================================================
+# TLS / Let's Encrypt — disabled (Cloudflare Origin CA handles TLS)
+# ==============================================================================
+letsencrypt['enable'] = false
+
+# ==============================================================================
+# Error display — hide verbose errors from unauthenticated users
+# ==============================================================================
+gitlab_rails['display_verbose_errors'] = false
+
+# ==============================================================================
+# Initial root password (only applied on first install; ignored on reconfigure)
+# Value must be passed as Ansible var; never hardcode here.
+# ==============================================================================
+gitlab_rails['initial_root_password'] = '{{ gitlab_root_password }}'
+gitlab_rails['initial_shared_runners_registration_token'] = nil
+
+# ==============================================================================
+# Timezone
+# ==============================================================================
+gitlab_rails['time_zone'] = 'UTC'
+
+# ==============================================================================
+# Email (disabled until SMTP / Postal configured)
+# ==============================================================================
+gitlab_rails['smtp_enable'] = false
+
+# ==============================================================================
+# Container Registry
+# CRITICAL: registry_nginx bound to 127.0.0.1 only — same loopback constraint
+# as nginx above. cloudflared routes registry.platform.helixstax.net -> 127.0.0.1:5050
+# ==============================================================================
+{% if gitlab_registry_enabled | default(true) %}
+registry_external_url '{{ gitlab_registry_external_url }}'
+registry_nginx['listen_port'] = 5050
+registry_nginx['listen_https'] = false
+registry_nginx['listen_addresses'] = ['127.0.0.1']
+registry_nginx['proxy_set_headers'] = {
+  'Host'              => '$http_host',
+  'X-Real-IP'         => '$remote_addr',
+  'X-Forwarded-For'   => '$proxy_add_x_forwarded_for',
+  'X-Forwarded-Proto' => 'https',
+  'X-Forwarded-Ssl'   => 'on'
+}
+# Registry metadata DB GC — requires GitLab 17.5+.
+# WARNING: once enabled, NEVER run `gitlab-backup-cli gc` CLI directly.
+# Mixed-mode metadata GC causes data loss. Use UI-based GC only.
+registry['database']['enabled'] = true
+registry['gc']['disabled'] = false
+# Filesystem storage backend (default path under /var/opt/gitlab/gitlab-rails/shared/registry)
+registry['storage'] = {
+  'filesystem' => { 'rootdirectory' => '/var/opt/gitlab/gitlab-rails/shared/registry' }
+}
+{% else %}
+registry['enable'] = false
+{% endif %}
+
+# ==============================================================================
+# Prometheus / metrics
+# CRITICAL: bound to 127.0.0.1 — prevents metric leak (user emails, repo names,
+# Sidekiq queue contents) to anyone reaching the OVH public IP.
+# monitoring_whitelist restricted to loopback only.
+# The cluster Prometheus scrapes GitLab's /-/metrics endpoint over the CF tunnel
+# instead of a direct IP scrape.
+# ==============================================================================
+prometheus['enable'] = false
+prometheus['listen_address'] = '127.0.0.1:9090'
+gitlab_rails['monitoring_whitelist'] = ['127.0.0.1/32']
+
+# ==============================================================================
+# Puma — application server
+#
+# CRITICAL: puma['listen'] = '' disables the TCP bind.
+# CrowdSec LAPI occupies 127.0.0.1:8080 on this host. Puma's default TCP
+# listener would conflict. Setting listen to '' makes Omnibus write nil for
+# listen_tcp in puma.rb — Unix socket only (sufficient; Workhorse uses socket).
+#
+# Memory guard: per_worker_max_memory_mb=1200 prevents runaway worker OOM.
+# worker_timeout=60 avoids zombie workers on slow git operations.
+# ==============================================================================
+puma['worker_processes'] = 2
+puma['max_threads'] = 4
+puma['min_threads'] = 1
+puma['listen'] = ''
+puma['socket'] = '/var/opt/gitlab/gitlab-rails/sockets/gitlab.socket'
+puma['per_worker_max_memory_mb'] = 1200
+puma['worker_timeout'] = 60
+
+# ==============================================================================
+# Sidekiq — background job processor
+# concurrency=10: balanced for 4-vCPU box with GitLab alone (no K3s co-tenant)
+# ==============================================================================
+sidekiq['concurrency'] = 10
+
+# ==============================================================================
+# PostgreSQL (bundled) tuning
+# effective_cache_size, work_mem, maintenance_work_mem: standard single-instance
+# settings for an 8GB+ box.
+# trust_auth_cidr_addresses=[]: require password auth even on loopback (defense-in-depth).
+# checkpoint_completion_target=0.9: spread checkpoint I/O to reduce latency spikes.
+# ==============================================================================
+postgresql['max_connections'] = 100
+postgresql['shared_buffers'] = '256MB'
+postgresql['effective_cache_size'] = '1GB'
+postgresql['work_mem'] = '16MB'
+postgresql['maintenance_work_mem'] = '128MB'
+postgresql['checkpoint_completion_target'] = 0.9
+postgresql['trust_auth_cidr_addresses'] = []
+
+# ==============================================================================
+# OmniAuth — Zitadel OIDC
+# STUB: client_id and client_secret are placeholders set to STUB_REPLACE_IN_P9.
+# In Phase 9 (P9), re-run `ansible-playbook --tags configure` after populating
+# gitlab_oidc_client_id and gitlab_oidc_client_secret from secrets-vault.
+#
+# omniauth_block_auto_created_users=true: admin must approve new SSO accounts.
+# preferred_username as uid_field: stable across Zitadel email changes.
+# PKCE: required for public clients; GitLab 16+ supports it natively.
+# ==============================================================================
+gitlab_rails['omniauth_enabled'] = true
+gitlab_rails['omniauth_allow_single_sign_on'] = ['openid_connect']
+gitlab_rails['omniauth_block_auto_created_users'] = true
+gitlab_rails['omniauth_auto_link_user'] = ['openid_connect']
+gitlab_rails['omniauth_providers'] = [
+  {
+    name: 'openid_connect',
+    label: 'Helix Stax SSO',
+    icon: nil,
+    args: {
+      name: 'openid_connect',
+      scope: ['openid', 'profile', 'email'],
+      response_type: 'code',
+      issuer: '{{ gitlab_oidc_issuer | default("https://auth.helixstax.net") }}',
+      discovery: true,
+      client_auth_method: 'basic',
+      uid_field: 'preferred_username',
+      pkce: true,
+      client_options: {
+        identifier: '{{ gitlab_oidc_client_id | default("STUB_REPLACE_IN_P9") }}',
+        secret: '{{ gitlab_oidc_client_secret | default("STUB_REPLACE_IN_P9") }}',
+        redirect_uri: '{{ gitlab_external_url }}/users/auth/openid_connect/callback'
+      }
+    }
+  }
+]
+
+# ==============================================================================
+# Rate limiting — rack_attack (git basic auth)
+# ip_whitelist: loopback only; do NOT whitelist operator IPs here — use
+# CrowdSec whitelists for that.
+# ==============================================================================
+gitlab_rails['rack_attack_git_basic_auth'] = {
+  'enabled'     => true,
+  'ip_whitelist' => ['127.0.0.1'],
+  'maxretry'    => 10,
+  'findtime'    => 60,
+  'bantime'     => 3600
+}
+
+# ==============================================================================
+# Backup
+# backup_keep_time=259200 (3 days) — short local retention; Restic -> B2 handles
+# long-term retention (7d/4w/12m).
+# backup_archive_permissions=0640 — readable by gitlab user only, not world.
+# ==============================================================================
+gitlab_rails['backup_path'] = '/var/opt/gitlab/backups'
+gitlab_rails['backup_archive_permissions'] = 0640
+gitlab_rails['backup_keep_time'] = 259200
+
+# ==============================================================================
+# Disabled bundled services
+# All monitoring (prometheus, exporters) is either disabled or loopback-only.
+# Mattermost, Pages, KAS, Grafana (bundled) are not used in this deployment.
+# Disabling reduces attack surface and memory footprint.
+# ==============================================================================
+mattermost['enable'] = false
+gitlab_pages['enable'] = false
+pages_nginx['enable'] = false
+gitlab_kas['enable'] = false
+alertmanager['enable'] = false
+grafana['enable'] = false
+node_exporter['enable'] = false
+redis_exporter['enable'] = false
+postgres_exporter['enable'] = false
+gitlab_exporter['enable'] = false
+
+# ==============================================================================
+# Logging / logrotate
+# ==============================================================================
+logging['logrotate_frequency'] = "weekly"
+logging['logrotate_rotate']    = 4
+logging['logrotate_compress']  = "compress"
