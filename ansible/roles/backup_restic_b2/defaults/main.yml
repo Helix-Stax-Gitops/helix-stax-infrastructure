@@ -1,0 +1,57 @@
+---
+# ==============================================================================
+# backup_restic_b2 role defaults
+# Override in host_vars or group_vars. Never override in playbook vars block.
+# ==============================================================================
+
+# Paths to include in each restic backup snapshot (after gitlab-backup creates
+# the SQL dump in /var/opt/gitlab/backups).
+restic_backup_paths:
+  - /var/opt/gitlab/backups
+  - /etc/gitlab
+
+# Restic snapshot tags applied to every backup run
+restic_backup_tags:
+  - gitlab-config
+  - critical
+
+# Restic retention policy (applied after each successful backup).
+# keep_daily / keep_weekly / keep_monthly are passed to `restic forget --prune`.
+restic_keep_daily: 7
+restic_keep_weekly: 4
+restic_keep_monthly: 12
+
+# Systemd timer schedule — OnCalendar format.
+# Default: 02:00 UTC daily.
+restic_timer_oncalendar: "*-*-* 02:00:00 UTC"
+
+# Directory that holds restic env file and helper script
+restic_config_dir: /etc/restic
+
+# Path for the backup helper script
+restic_script_path: /usr/local/bin/restic-backup.sh
+
+# Systemd unit names
+restic_service_name: restic-backup
+restic_timer_name: restic-backup.timer
+
+# B2 bucket and repository path.
+# RESTIC_REPOSITORY is assembled as: b2:<bucket>:<path>
+restic_b2_bucket: helixstax-origin-backups
+restic_b2_repo_path: origin/
+
+# Vars that MUST be set in host_vars (or passed at playbook runtime).
+# These are intentionally blank here — role will fail if not overridden.
+# They are sourced from Cloudflare secrets-vault at playbook runtime:
+#   B2_ORIGIN_ACCOUNT_ID        — Backblaze B2 application key ID
+#   B2_ORIGIN_APPLICATION_KEY   — Backblaze B2 application key (no deleteFiles perm)
+#   RESTIC_PASSWORD_ORIGIN      — Restic repo encryption password (paper copy in safe)
+#
+# In your playbook, pass them via:
+#   vars:
+#     restic_b2_account_id:      "{{ lookup('env', 'B2_ORIGIN_ACCOUNT_ID') | mandatory }}"
+#     restic_b2_application_key: "{{ lookup('env', 'B2_ORIGIN_APPLICATION_KEY') | mandatory }}"
+#     restic_password:           "{{ lookup('env', 'RESTIC_PASSWORD_ORIGIN') | mandatory }}"
+restic_b2_account_id: ""
+restic_b2_application_key: ""
+restic_password: ""

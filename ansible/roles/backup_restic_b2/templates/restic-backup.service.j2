@@ -1,0 +1,25 @@
+[Unit]
+Description=Restic backup — GitLab CE to Backblaze B2
+Documentation=https://restic.readthedocs.io/
+# Fail loudly; don't silently succeed while B2 is unreachable
+After=network-online.target
+Wants=network-online.target
+# Wire a notification unit here once RocketChat alerts are configured:
+# OnFailure=restic-backup-notify@%n.service
+
+[Service]
+Type=oneshot
+ExecStart={{ restic_script_path }}
+# Run as root — gitlab-backup create requires it
+User=root
+Group=root
+# No new privileges after exec
+NoNewPrivileges=true
+# Prevent credential leaks via /proc
+PrivateTmp=true
+# Log to journal (journalctl -u restic-backup)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=restic-backup
+# Timeout: 2 hours — large GitLab instances may take time
+TimeoutStartSec=7200

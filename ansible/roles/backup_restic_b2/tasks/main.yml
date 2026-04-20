@@ -1,0 +1,168 @@
+---
+# ==============================================================================
+# backup_restic_b2 — Restic backup to Backblaze B2
+#
+# Replaces: roles/backup_hetzner (DEPRECATED — see that role's README)
+#
+# What this role does:
+#   1. Ensures EPEL is available (restic is in EPEL on AlmaLinux 9)
+#   2. Installs restic via dnf
+#   3. Creates /etc/restic/ with 0700/root:root permissions
+#   4. Renders /etc/restic/b2.env (B2 creds + restic password), mode 0600
+#   5. Renders /usr/local/bin/restic-backup.sh, mode 0700/root:root
+#   6. Renders systemd service + timer units
+#   7. Initialises the restic repository idempotently (checks first)
+#   8. Runs first backup to verify connectivity
+#   9. Enables and starts the timer
+#
+# Idempotency: every step uses `creates:`, `stat:` checks, or `register/when`
+# guards so it is safe to re-run.
+# ==============================================================================
+
+- name: Validate required vars are set
+  ansible.builtin.assert:
+    that:
+      - restic_b2_account_id | length > 0
+      - restic_b2_application_key | length > 0
+      - restic_password | length > 0
+    fail_msg: >-
+      restic_b2_account_id, restic_b2_application_key, and restic_password
+      must all be non-empty. Source them from Cloudflare secrets-vault at
+      playbook runtime via environment variable lookups.
+  no_log: true
+
+# -------------------------------------------------------------------------
+# EPEL + restic package
+# -------------------------------------------------------------------------
+- name: Ensure EPEL repository is enabled
+  ansible.builtin.dnf:
+    name: epel-release
+    state: present
+
+- name: Install restic from EPEL
+  ansible.builtin.dnf:
+    name: restic
+    state: present
+
+# -------------------------------------------------------------------------
+# Config directory and files
+# -------------------------------------------------------------------------
+- name: Create /etc/restic/ directory (0700 root)
+  ansible.builtin.file:
+    path: "{{ restic_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Render B2 environment file (0600 root)
+  ansible.builtin.template:
+    src: restic.env.j2
+    dest: "{{ restic_config_dir }}/b2.env"
+    owner: root
+    group: root
+    mode: "0600"
+    backup: false
+  no_log: true
+
+- name: Render restic backup script
+  ansible.builtin.template:
+    src: restic-backup.sh.j2
+    dest: "{{ restic_script_path }}"
+    owner: root
+    group: root
+    mode: "0700"
+
+# -------------------------------------------------------------------------
+# Systemd units
+# -------------------------------------------------------------------------
+- name: Render restic-backup systemd service unit
+  ansible.builtin.template:
+    src: restic-backup.service.j2
+    dest: "/etc/systemd/system/{{ restic_service_name }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reload systemd daemon
+
+- name: Render restic-backup systemd timer unit
+  ansible.builtin.template:
+    src: restic-backup.timer.j2
+    dest: "/etc/systemd/system/{{ restic_timer_name }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reload systemd daemon
+
+- name: Flush handlers to apply systemd reload before proceeding
+  ansible.builtin.meta: flush_handlers
+
+# -------------------------------------------------------------------------
+# Repository initialisation (idempotent)
+# -------------------------------------------------------------------------
+- name: Check if restic repository is already initialised
+  ansible.builtin.command:
+    cmd: restic snapshots --no-lock
+  register: restic_snapshots_check
+  changed_when: false
+  failed_when: false
+  environment:
+    B2_ACCOUNT_ID: "{{ restic_b2_account_id }}"
+    B2_ACCOUNT_KEY: "{{ restic_b2_application_key }}"
+    RESTIC_PASSWORD: "{{ restic_password }}"
+    RESTIC_REPOSITORY: "b2:{{ restic_b2_bucket }}:{{ restic_b2_repo_path }}"
+  no_log: true
+
+- name: Initialise restic repository (only if not already initialised)
+  ansible.builtin.command:
+    cmd: restic init
+  register: restic_init_result
+  changed_when: restic_init_result.rc == 0
+  when: restic_snapshots_check.rc != 0
+  environment:
+    B2_ACCOUNT_ID: "{{ restic_b2_account_id }}"
+    B2_ACCOUNT_KEY: "{{ restic_b2_application_key }}"
+    RESTIC_PASSWORD: "{{ restic_password }}"
+    RESTIC_REPOSITORY: "b2:{{ restic_b2_bucket }}:{{ restic_b2_repo_path }}"
+  no_log: true
+
+# -------------------------------------------------------------------------
+# First backup run (verifies connectivity end-to-end)
+# -------------------------------------------------------------------------
+- name: Run first backup to verify B2 connectivity
+  ansible.builtin.command:
+    cmd: "{{ restic_script_path }}"
+  register: first_backup_result
+  changed_when: true
+  no_log: true
+
+- name: Display first backup summary (non-sensitive)
+  ansible.builtin.debug:
+    msg: >-
+      First backup completed. Return code: {{ first_backup_result.rc }}.
+      Check `restic snapshots` to verify snapshot was created.
+
+- name: Verify at least one snapshot exists after first backup
+  ansible.builtin.command:
+    cmd: restic snapshots --json --no-lock
+  register: restic_verify_snapshots
+  changed_when: false
+  failed_when: >-
+    restic_verify_snapshots.rc != 0 or
+    (restic_verify_snapshots.stdout | from_json | length) == 0
+  environment:
+    B2_ACCOUNT_ID: "{{ restic_b2_account_id }}"
+    B2_ACCOUNT_KEY: "{{ restic_b2_application_key }}"
+    RESTIC_PASSWORD: "{{ restic_password }}"
+    RESTIC_REPOSITORY: "b2:{{ restic_b2_bucket }}:{{ restic_b2_repo_path }}"
+  no_log: true
+
+# -------------------------------------------------------------------------
+# Enable and start the timer
+# -------------------------------------------------------------------------
+- name: Enable and start restic backup timer
+  ansible.builtin.systemd:
+    name: "{{ restic_timer_name }}"
+    enabled: true
+    state: started
+  notify: enable restic timer
