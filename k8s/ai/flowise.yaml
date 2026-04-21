@@ -1,0 +1,123 @@
+# Flowise — visual AI agent builder
+# Namespace: ai
+# NodeSelector: helix-stax-ai (forge)
+# Port: 3000 → NodePort 31300
+#
+# Credentials supplied via Secret (not env vars with plaintext values).
+# Create the secret before applying:
+#   kubectl create secret generic flowise-secret \
+#     --from-literal=username=admin \
+#     --from-literal=password=helixstax2026 \
+#     -n ai
+#
+# Apply:
+#   kubectl apply -f k8s/ai/flowise.yaml
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: flowise-data
+  namespace: ai
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: flowise
+  namespace: ai
+  labels:
+    app: flowise
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: flowise
+  template:
+    metadata:
+      labels:
+        app: flowise
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: helix-stax-ai
+      securityContext:
+        runAsNonRoot: false  # flowiseai/flowise runs as root; upstream image requirement
+      containers:
+        - name: flowise
+          image: flowiseai/flowise:latest
+          imagePullPolicy: Always
+          command: ["flowise", "start"]
+          ports:
+            - containerPort: 3000
+              name: http
+          env:
+            - name: FLOWISE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: flowise-secret
+                  key: username
+            - name: FLOWISE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: flowise-secret
+                  key: password
+            - name: DATABASE_PATH
+              value: "/root/.flowise"
+            - name: APIKEY_PATH
+              value: "/root/.flowise"
+            - name: SECRETKEY_PATH
+              value: "/root/.flowise"
+            - name: LOG_PATH
+              value: "/root/.flowise/logs"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: 1000m
+              memory: 2Gi
+          volumeMounts:
+            - name: flowise-data
+              mountPath: /root/.flowise
+          livenessProbe:
+            httpGet:
+              path: /api/v1/ping
+              port: 3000
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /api/v1/ping
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: flowise-data
+          persistentVolumeClaim:
+            claimName: flowise-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: flowise
+  namespace: ai
+  labels:
+    app: flowise
+spec:
+  type: NodePort
+  selector:
+    app: flowise
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+      nodePort: 31300

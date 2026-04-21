@@ -1,0 +1,56 @@
+# Traefik v3 IngressRoute for helix-chat
+# Uses traefik.io/v1alpha1 CRD (NOT traefik.containo.us — that API is retired in v3)
+# TLS terminated by Cloudflare Origin CA — no secretName section needed
+# Cloudflare tunnel (helix-hub-tunnel) must have route:
+#   chat.helixstax.net -> http://helix-chat.ai-agents.svc.cluster.local:80
+# See: cloudflared values.yaml routing notes for update procedure
+{{- if .Values.ingress.enabled }}
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: {{ include "helix-chat.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "helix-chat.labels" . | nindent 4 }}
+spec:
+  entryPoints:
+    - {{ .Values.ingress.entryPoint }}
+  routes:
+    - match: Host(`{{ .Values.ingress.host }}`)
+      kind: Rule
+      services:
+        - name: {{ include "helix-chat.fullname" . }}
+          port: {{ .Values.service.port }}
+      middlewares:
+        - name: helix-chat-security-headers
+          namespace: {{ .Release.Namespace }}
+---
+# Security headers middleware — CSP enforces that the browser only connects to
+# known origins (n8n, Zitadel). Adjust connect-src if webhook URL changes.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: helix-chat-security-headers
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "helix-chat.labels" . | nindent 4 }}
+spec:
+  headers:
+    contentSecurityPolicy: >-
+      default-src 'self';
+      script-src 'self';
+      style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+      font-src 'self' https://fonts.gstatic.com;
+      connect-src 'self' https://n8n.helixstax.net https://zitadel.helixstax.net;
+      img-src 'self' data:;
+      frame-src https://zitadel.helixstax.net;
+      object-src 'none';
+      base-uri 'self'
+    browserXssFilter: true
+    contentTypeNosniff: true
+    frameDeny: true
+    referrerPolicy: "strict-origin-when-cross-origin"
+    stsSeconds: 31536000
+    stsIncludeSubdomains: true
+{{- end }}
