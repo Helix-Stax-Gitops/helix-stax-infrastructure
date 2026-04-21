@@ -33,6 +33,9 @@ auth:
   existingSecretPasswordKey: valkey-password
 
 primary:
+  configuration: |-
+    maxmemory 384mb
+    maxmemory-policy allkeys-lru
   nodeSelector:
     workload: platform                 # Runs on heart (CP node)
   resources:

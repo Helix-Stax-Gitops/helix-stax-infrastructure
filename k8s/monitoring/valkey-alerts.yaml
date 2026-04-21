@@ -1,0 +1,107 @@
+---
+# Valkey PrometheusRule — Alerting for Valkey (Redis-compatible cache)
+#
+# Metrics source: bitnami/redis-exporter sidecar on the Valkey pod
+# ServiceMonitor: k8s/monitoring/... (provisioned via Helm values metrics.serviceMonitor)
+#
+# Label release: monitoring required for kube-prometheus-stack PrometheusRule discovery.
+# Namespace: monitoring (where Prometheus Operator runs).
+#
+# Apply:
+#   kubectl apply -f k8s/monitoring/valkey-alerts.yaml
+#
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: valkey-alerts
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  groups:
+    - name: valkey.availability
+      rules:
+        - alert: ValkeyDown
+          expr: redis_up == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Valkey instance is down ({{ $labels.instance }})"
+            description: "redis_up == 0 for {{ $labels.instance }}. Valkey has been unreachable for more than 1 minute. Check the Valkey pod status in the database namespace."
+
+        - alert: ValkeyExporterDown
+          expr: redis_exporter_last_scrape_error == 1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Valkey exporter scrape error ({{ $labels.instance }})"
+            description: "redis_exporter_last_scrape_error == 1 for {{ $labels.instance }}. The redis-exporter sidecar cannot connect to Valkey. Metrics may be stale."
+
+    - name: valkey.memory
+      rules:
+        - alert: ValkeyMemoryHigh
+          expr: >
+            (redis_memory_used_bytes / redis_memory_max_bytes) > 0.85
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Valkey memory usage high ({{ $labels.instance }})"
+            description: >
+              Valkey memory usage is {{ $value | humanizePercentage }} of maxmemory on {{ $labels.instance }}.
+              Above 85% — evictions may begin soon depending on the eviction policy.
+
+        - alert: ValkeyMemoryCritical
+          expr: >
+            (redis_memory_used_bytes / redis_memory_max_bytes) > 0.95
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Valkey memory usage critical ({{ $labels.instance }})"
+            description: >
+              Valkey memory usage is {{ $value | humanizePercentage }} of maxmemory on {{ $labels.instance }}.
+              Above 95% — active evictions or OOM likely imminent.
+
+    - name: valkey.evictions
+      rules:
+        - alert: ValkeyEvictions
+          expr: >
+            increase(redis_evicted_keys_total[5m]) > 0
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Valkey is evicting keys ({{ $labels.instance }})"
+            description: >
+              {{ $value | printf "%.0f" }} keys evicted in the last 5 minutes on {{ $labels.instance }}.
+              Review memory limits and key TTL configuration.
+
+    - name: valkey.connections
+      rules:
+        - alert: ValkeyConnectionsHigh
+          expr: >
+            (redis_connected_clients / redis_config_maxclients) > 0.80
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Valkey connected clients above 80% of maxclients ({{ $labels.instance }})"
+            description: >
+              {{ $value | humanizePercentage }} of maxclients in use on {{ $labels.instance }}
+              ({{ $labels.instance }} has {{ printf "redis_connected_clients{instance=\"%s\"}" $labels.instance | query | first | value | printf "%.0f" }} connected clients).
+              Review application connection pooling.
+
+        - alert: ValkeyRejectedConnections
+          expr: >
+            increase(redis_rejected_connections_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Valkey is rejecting connections ({{ $labels.instance }})"
+            description: >
+              {{ $value | printf "%.0f" }} connections rejected in the last 5 minutes on {{ $labels.instance }}.
+              maxclients limit has been reached. Immediate action required.
