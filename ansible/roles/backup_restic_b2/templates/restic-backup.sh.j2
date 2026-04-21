@@ -70,14 +70,26 @@ log "[2/3] Restic backup complete."
 
 # ---------------------------------------------------------------------------
 # Step 3: Enforce retention policy and prune old snapshots from B2
+#
+# Exit code 11 from `restic forget` means "no snapshots matched the forget
+# policy" (i.e., all snapshots are kept by the retention rules). This is
+# expected when the repo is young and all snapshots fall within the keep
+# window. Treat exit 11 as success.
 # ---------------------------------------------------------------------------
 log "[3/3] Running restic forget --prune (retention: {{ restic_keep_daily }}d/{{ restic_keep_weekly }}w/{{ restic_keep_monthly }}m)..."
+forget_rc=0
 /usr/local/bin/restic forget \
   --keep-daily {{ restic_keep_daily }} \
   --keep-weekly {{ restic_keep_weekly }} \
   --keep-monthly {{ restic_keep_monthly }} \
   --prune \
-  --verbose
+  --verbose || forget_rc=$?
+
+# Exit 11 = no snapshots removed (all kept by policy) — not an error
+if [ "${forget_rc}" -ne 0 ] && [ "${forget_rc}" -ne 11 ]; then
+  log "ERROR: restic forget exited with code ${forget_rc}."
+  exit "${forget_rc}"
+fi
 
 log "[3/3] Retention policy applied."
 
