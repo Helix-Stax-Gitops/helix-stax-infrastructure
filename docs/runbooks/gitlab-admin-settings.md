@@ -7,6 +7,118 @@
 
 ---
 
+## Root Account: API-Only (Service Account)
+
+**State as of 2026-04-21**: Root is a locked-down service account. UI login is intentionally
+impossible — the password has been scrambled to a random 64-char hex value. The account
+exists solely for emergency admin operations via API.
+
+### Emergency Credential
+
+The root Personal Access Token is stored in the secrets vault:
+
+```bash
+bash ~/.claude/scripts/fetch-secret.sh GITLAB_ROOT_PAT
+```
+
+| Field | Value |
+|-------|-------|
+| PAT name | `root-api-only-20260421` |
+| PAT id | 6 |
+| Scopes | `api`, `sudo`, `admin_mode`, `read_user`, `read_repository`, `write_repository`, `read_registry`, `write_registry` |
+| Expires | **2027-04-21** — rotate before this date |
+| Vault key | `GITLAB_ROOT_PAT` |
+
+**Expiry reminder**: Add a calendar reminder for 2027-04-14 (one week before expiry) to rotate.
+
+### What "API-only" means
+
+- Root cannot log in via the GitLab web UI (password is `SecureRandom.hex(32)` — unknown and unsaved)
+- Root has no 2FA to worry about — PATs bypass 2FA enforcement
+- Root has accepted the instance ToS programmatically (`accepted_term_id = 1`)
+- Root has 0 SSH keys registered
+- Root has 0 active web sessions
+
+### Verify root PAT is working
+
+From the OVH origin via loopback:
+
+```bash
+# Fetch PAT from vault first
+PAT=$(bash ~/.claude/scripts/fetch-secret.sh GITLAB_ROOT_PAT)
+
+# Verify against loopback API (CF Bot Fight blocks external API calls)
+curl -s "http://127.0.0.1/api/v4/user" \
+  -H "PRIVATE-TOKEN: $PAT" \
+  -H "Host: platform.helixstax.net" | python3 -c "
+import sys, json
+u = json.load(sys.stdin)
+print(f'user={u[\"username\"]} admin={u[\"is_admin\"]} id={u[\"id\"]}')"
+```
+
+Expected: `user=root admin=True id=1`
+
+### Rotate the root PAT
+
+When the PAT is expiring or compromised:
+
+```bash
+# 1. Mint new PAT via Rails
+ssh -i ~/.ssh/origin_key -p 2222 wakeem@15.204.119.241 "sudo gitlab-rails runner '
+  u = User.find(1)
+  # Revoke old PAT(s)
+  u.personal_access_tokens.where(revoked: false).each { |p| p.update!(revoked: true) }
+  # Mint new
+  new_pat = PersonalAccessToken.new(
+    user: u,
+    name: \"root-api-only-\" + Time.now.strftime(\"%Y%m%d\"),
+    scopes: [\"api\",\"sudo\",\"admin_mode\",\"read_user\",\"read_repository\",\"write_repository\",\"read_registry\",\"write_registry\"],
+    expires_at: 1.year.from_now
+  )
+  new_pat.save!
+  STDERR.puts new_pat.token
+' 2>/tmp/new_root_pat.tmp"
+
+# 2. Push to vault
+NEW_PAT=$(ssh -i ~/.ssh/origin_key -p 2222 wakeem@15.204.119.241 "cat /tmp/new_root_pat.tmp")
+cd ~/HelixStax/shared/cloudflare-workers/secrets-vault
+npx wrangler secrets-store secret list 76b8b700e1a544659920dc3a843f9626 --remote 2>&1 | grep GITLAB_ROOT_PAT
+# Note the ID, then delete old and create new:
+# npx wrangler secrets-store secret delete 76b8b700e1a544659920dc3a843f9626 --secret-id <ID> --remote
+# npx wrangler secrets-store secret create 76b8b700e1a544659920dc3a843f9626 --name GITLAB_ROOT_PAT --value "$NEW_PAT" --comment "Root API-only PAT. Expires <new-date>." --scopes workers --remote
+# npx wrangler deploy
+
+# 3. Clean up
+ssh -i ~/.ssh/origin_key -p 2222 wakeem@15.204.119.241 "rm -f /tmp/new_root_pat.tmp"
+```
+
+### Recovery: PAT is compromised or lost
+
+If `GITLAB_ROOT_PAT` is compromised or expired and cannot be rotated via the normal flow,
+use Rails console access via SSH as the recovery path:
+
+```bash
+ssh -i ~/.ssh/origin_key -p 2222 wakeem@15.204.119.241
+sudo gitlab-rails console
+```
+
+```ruby
+# In the Rails console, mint a new PAT manually
+u = User.find(1)
+pat = PersonalAccessToken.new(
+  user: u,
+  name: "root-emergency-#{Time.now.strftime('%Y%m%d%H%M')}",
+  scopes: ["api","sudo","admin_mode"],
+  expires_at: 7.days.from_now  # Short-lived emergency token
+)
+pat.save!
+puts pat.token  # Copy this value immediately — only shown once
+```
+
+Then upload to vault and rotate the compromised token.
+
+---
+
 ## MFA Enforcement
 
 ### Current State (verified 2026-04-21)
@@ -21,43 +133,13 @@
 | Username | Admin | 2FA Enrolled | Grace Status | Risk |
 |----------|-------|-------------|--------------|------|
 | Wakeem | yes | yes | compliant | none |
-| root | yes | no | grace not started | HIGH — see below |
-| GitLabDuo | no | no | grace not started | medium |
+| root | yes | N/A — API-only | no web login possible | none — see above |
+| GitLabDuo | no | no | grace not started | low — bot account, PAT-only |
 
-### Risk: root Admin Without 2FA
+### Root + 2FA: Not Applicable
 
-The `root` account has 2FA enforcement ON but has not enrolled 2FA. The 48-hour grace
-window starts the moment `root` next logs in via the web UI. If no TOTP is enrolled
-before the grace expires, root will be locked out until an admin resets via Rails.
-
-**Recommended action**: Either enroll 2FA on the root account immediately, or convert
-it to a service account with no web UI login (use API tokens only).
-
-To enroll 2FA for root:
-1. Log in as root at https://platform.helixstax.net
-2. Navigate: User Menu > Edit Profile > Account (left sidebar)
-3. Expand "Two-Factor Authentication"
-4. Scan QR code with TOTP app (Authy, Google Authenticator, etc.)
-5. Enter the 6-digit code to confirm
-6. Save recovery codes in the secrets vault
-
-To check root's grace window status at any time:
-```bash
-sudo gitlab-rails runner '
-  u = User.find_by(username: "root")
-  s = ApplicationSetting.current
-  grace_start = u.otp_grace_period_started_at
-  puts "2fa_enrolled=#{u.two_factor_enabled?}"
-  puts "grace_started=#{grace_start}"
-  if grace_start
-    expires = grace_start + s.two_factor_grace_period.hours
-    puts "grace_expires=#{expires}"
-    puts "grace_expired=#{Time.now.utc > expires}"
-  else
-    puts "grace_not_started=true (clock starts on next web login)"
-  end
-'
-```
+Root's password is scrambled. No web UI login is possible, so the 2FA grace window cannot
+start. The 48h grace clock only starts on a web UI login. Root is immune to 2FA lockout.
 
 ### Enabling/Disabling MFA Enforcement
 
@@ -125,12 +207,18 @@ Set during Wave A (2026-04-21). Users must accept ToS on first login.
 Section 2 of the ToS references MFA as required — this is enforced via the
 `require_two_factor_authentication` setting above.
 
+Root's ToS acceptance was set programmatically (2026-04-21) since root cannot use the
+web UI. `users.accepted_term_id = 1`, `term_agreements` row id=2.
+
 To check ToS enforcement state:
 ```bash
 sudo gitlab-rails runner '
   s = ApplicationSetting.current
   puts "enforce_terms=#{s.enforce_terms}"
   puts "terms_content_length=#{s.terms.to_s.length} chars"
+  User.where(admin: true).each { |u|
+    puts "admin=#{u.username} accepted_term_id=#{u.accepted_term_id} required_not_accepted=#{u.required_terms_not_accepted?}"
+  }
 '
 ```
 
@@ -174,3 +262,4 @@ curl --silent --header "PRIVATE-TOKEN: <pat>" \
 |------|--------|-----------|-------|
 | 2026-04-21 | `require_2fa=true`, `grace=48h` | Kit Morrow (devops-engineer) | Verified via Rails runner. Wakeem compliant. root unenrolled — grace not started. |
 | 2026-04-21 | Instance ToS applied | Kit Morrow (devops-engineer) | Wave A settings applied. |
+| 2026-04-21 | Root converted to API-only service account | Kit Morrow (devops-engineer) | PAT minted (id=6, name=root-api-only-20260421, expires 2027-04-21), password scrambled, sessions revoked (0 active), SSH keys removed (0), ToS accepted programmatically. Vault: GITLAB_ROOT_PAT added, GITLAB_ROOT_PASSWORD_INITIAL removed. |
