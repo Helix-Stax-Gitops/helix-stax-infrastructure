@@ -1,0 +1,213 @@
+# Postiz values for Helix Stax
+# Chart: helm/postiz (custom — no official chart exists)
+# App version: v2.21.4
+# Deploy via: Devtron Chart Store (custom chart) → automation namespace
+#
+# Prerequisites (must exist before helm install):
+#   1. CNPG database provisioned:
+#        kubectl apply -f helm/postiz/templates/cnpg-database.yaml
+#      This creates: postiz-pg cluster in database namespace
+#      Generates secret: postiz-pg-app (namespace: database)
+#
+#   2. postiz-secrets in automation namespace:
+#        kubectl create secret generic postiz-secrets -n automation \
+#          --from-literal=jwt-secret='<32+ char random string>' \
+#          --from-literal=valkey-password='<password from valkey-auth secret>'
+#
+#   3. (Optional) postiz-oauth-secrets if enabling Zitadel SSO:
+#        kubectl create secret generic postiz-oauth-secrets -n automation \
+#          --from-literal=client-id='<Zitadel client ID>' \
+#          --from-literal=client-secret='<Zitadel client secret>'
+#
+#   4. (Optional) postiz-storage-secrets if using MinIO instead of local storage:
+#        kubectl create secret generic postiz-storage-secrets -n automation \
+#          --from-literal=access-key='<MinIO access key>' \
+#          --from-literal=secret-key='<MinIO secret key>'
+#
+# Namespace: automation
+# URL: https://postiz.helixstax.net
+
+replicaCount: 1
+
+image:
+  repository: ghcr.io/gitroomhq/postiz-app
+  tag: "v2.21.4"
+  pullPolicy: IfNotPresent
+
+# Service
+service:
+  type: ClusterIP
+  port: 5000
+
+# Disable built-in ingress — Traefik IngressRoute used instead
+ingress:
+  enabled: false
+
+# --- Application URLs ---
+# These must match the DNS / Cloudflare tunnel config
+urls:
+  frontend: "https://postiz.helixstax.net"
+  backendPublic: "https://postiz.helixstax.net/api"
+  backendInternal: "http://postiz.automation.svc.cluster.local:5000/api"
+
+# --- Database ---
+# Uses existing helix-pg CNPG cluster. A new database 'postiz' is created
+# via the cnpg-database.yaml manifest (NOT a new cluster).
+# CNPG secret postiz-pg-app (namespace: database) is cross-namespace mounted
+# via the db.existingSecret mechanism.
+database:
+  # Name of the CNPG-generated secret in the database namespace.
+  # Must be cross-namespace copied to automation namespace before deploy.
+  # See README for copy command.
+  existingSecret: postiz-db-credentials   # copied from database/postiz-pg-app
+  existingSecretUriKey: uri               # CNPG generates 'uri' key with full connection string
+
+# --- Valkey (Redis-compatible cache) ---
+valkey:
+  # Valkey is in the database namespace — internal cluster DNS
+  host: "valkey-primary.database.svc.cluster.local"
+  port: 6379
+  # Reference the existing valkey-auth secret (copy to automation namespace)
+  existingSecret: valkey-auth-copy         # copied from database/valkey-auth
+  existingSecretPasswordKey: valkey-password
+
+# --- Authentication ---
+auth:
+  # postiz-secrets must be pre-created in automation namespace
+  jwtSecretName: postiz-secrets
+  jwtSecretKey: jwt-secret
+
+# --- Storage ---
+# "local" uses a PersistentVolumeClaim for uploads.
+# "cloudflare" uses Cloudflare R2 (set storageProvider: cloudflare and configure r2 section).
+# "minio" uses in-cluster MinIO — recommended for production.
+storageProvider: "local"  # local | cloudflare | minio
+
+# MinIO storage config (when storageProvider: minio)
+minio:
+  endpoint: "http://minio.storage.svc.cluster.local:9000"
+  bucket: "postiz-uploads"
+  region: "us-east-1"
+  existingSecret: postiz-storage-secrets
+  accessKeySecretKey: access-key
+  secretKeySecretKey: secret-key
+
+# Cloudflare R2 config (when storageProvider: cloudflare)
+cloudflareR2:
+  accountId: ""
+  bucketName: ""
+  bucketUrl: ""
+  region: "auto"
+  existingSecret: ""
+  accessKeySecretKey: ""
+  secretKeySecretKey: ""
+
+# --- Local upload persistence (when storageProvider: local) ---
+persistence:
+  enabled: true
+  storageClass: local-path
+  size: 10Gi
+  accessMode: ReadWriteOnce
+  mountPath: /uploads
+
+# --- Generic OAuth (Zitadel SSO) ---
+# Set enabled: true and pre-create postiz-oauth-secrets to enable SSO
+oauth:
+  enabled: false
+  displayName: "Zitadel"
+  logoUrl: ""
+  # Base URL of the OIDC provider
+  issuerUrl: "https://zitadel.helixstax.net"
+  authUrl: "https://zitadel.helixstax.net/oauth/v2/authorize"
+  tokenUrl: "https://zitadel.helixstax.net/oauth/v2/token"
+  userinfoUrl: "https://zitadel.helixstax.net/oidc/v1/userinfo"
+  scope: "openid profile email"
+  existingSecret: postiz-oauth-secrets
+  clientIdKey: client-id
+  clientSecretKey: client-secret
+
+# --- Email (optional) ---
+# Postiz uses Resend for email (account activation, notifications).
+# Leave resendApiKey blank to disable email — users can still log in.
+email:
+  fromAddress: ""
+  fromName: "Postiz"
+  resendApiKeySecretName: ""   # secret name containing resend-api-key key
+  # If not using Resend, set disableRegistration: false and rely on invite flow
+  disableRegistration: false
+
+# --- Optional AI features ---
+openai:
+  apiKeySecretName: ""   # secret name containing openai-api-key key
+
+# --- Optional Stripe billing ---
+stripe:
+  enabled: false
+  publishableKeySecretName: ""
+  secretKeySecretName: ""
+
+# --- Resource limits ---
+# Postiz is a Next.js app with a NestJS backend — single process, moderate memory usage.
+resources:
+  requests:
+    cpu: 100m
+    memory: 512Mi
+  limits:
+    cpu: 500m
+    memory: 1Gi
+
+# --- Node placement ---
+# Automation workloads run on forge (helix-stax-ai, 138.201.131.157, 64GB RAM)
+nodeSelector:
+  workload: forge
+
+tolerations: []
+affinity: {}
+
+# --- Health probes ---
+# Postiz exposes /api/health on the backend
+livenessProbe:
+  httpGet:
+    path: /api/health
+    port: 5000
+  initialDelaySeconds: 60
+  periodSeconds: 30
+  timeoutSeconds: 10
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /api/health
+    port: 5000
+  initialDelaySeconds: 30
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+# --- Security context ---
+podSecurityContext:
+  fsGroup: 1000
+  runAsNonRoot: true
+
+containerSecurityContext:
+  runAsUser: 1000
+  runAsGroup: 1000
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false   # Postiz writes to /uploads and /tmp
+
+# --- Service account ---
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# --- Pod annotations ---
+podAnnotations: {}
+
+# --- Environment extras ---
+# Arbitrary additional env vars injected into the container
+extraEnv: []
+#  - name: API_LIMIT
+#    value: "100"
+#  - name: IS_GENERAL
+#    value: "true"

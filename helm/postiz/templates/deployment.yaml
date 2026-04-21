@@ -1,0 +1,238 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "postiz.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "postiz.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "postiz.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "postiz.selectorLabels" . | nindent 8 }}
+      annotations:
+        # Force pod restart when secrets change (hash of secret names)
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "postiz.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: postiz
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 5000
+              protocol: TCP
+          livenessProbe:
+            {{- toYaml .Values.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          env:
+            # --- Core URLs ---
+            - name: FRONTEND_URL
+              value: {{ .Values.urls.frontend | quote }}
+            - name: NEXT_PUBLIC_BACKEND_URL
+              value: {{ .Values.urls.backendPublic | quote }}
+            - name: BACKEND_INTERNAL_URL
+              value: {{ .Values.urls.backendInternal | quote }}
+
+            # --- Database ---
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.existingSecret }}
+                  key: {{ .Values.database.existingSecretUriKey }}
+
+            # --- Valkey (Redis-compatible) ---
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.valkey.existingSecret }}
+                  key: {{ .Values.valkey.existingSecretPasswordKey }}
+            - name: REDIS_URL
+              value: "redis://:$(VALKEY_PASSWORD)@{{ .Values.valkey.host }}:{{ .Values.valkey.port }}"
+
+            # --- JWT ---
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.jwtSecretName }}
+                  key: {{ .Values.auth.jwtSecretKey }}
+
+            # --- Storage ---
+            - name: STORAGE_PROVIDER
+              value: {{ .Values.storageProvider | quote }}
+            {{- if eq .Values.storageProvider "local" }}
+            - name: UPLOAD_DIRECTORY
+              value: {{ .Values.persistence.mountPath | quote }}
+            - name: NEXT_PUBLIC_UPLOAD_STATIC_DIRECTORY
+              value: {{ .Values.persistence.mountPath | quote }}
+            {{- end }}
+            {{- if eq .Values.storageProvider "minio" }}
+            - name: CLOUDFLARE_ACCOUNT_ID
+              value: ""
+            - name: STORAGE_PROVIDER
+              value: "cloudflare"
+            - name: CLOUDFLARE_BUCKETNAME
+              value: {{ .Values.minio.bucket | quote }}
+            - name: CLOUDFLARE_BUCKET_URL
+              value: {{ .Values.minio.endpoint | quote }}
+            - name: CLOUDFLARE_REGION
+              value: {{ .Values.minio.region | quote }}
+            - name: CLOUDFLARE_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.minio.existingSecret }}
+                  key: {{ .Values.minio.accessKeySecretKey }}
+            - name: CLOUDFLARE_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.minio.existingSecret }}
+                  key: {{ .Values.minio.secretKeySecretKey }}
+            {{- end }}
+            {{- if eq .Values.storageProvider "cloudflare" }}
+            - name: CLOUDFLARE_ACCOUNT_ID
+              value: {{ .Values.cloudflareR2.accountId | quote }}
+            - name: CLOUDFLARE_BUCKETNAME
+              value: {{ .Values.cloudflareR2.bucketName | quote }}
+            - name: CLOUDFLARE_BUCKET_URL
+              value: {{ .Values.cloudflareR2.bucketUrl | quote }}
+            - name: CLOUDFLARE_REGION
+              value: {{ .Values.cloudflareR2.region | quote }}
+            - name: CLOUDFLARE_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.cloudflareR2.existingSecret }}
+                  key: {{ .Values.cloudflareR2.accessKeySecretKey }}
+            - name: CLOUDFLARE_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.cloudflareR2.existingSecret }}
+                  key: {{ .Values.cloudflareR2.secretKeySecretKey }}
+            {{- end }}
+
+            # --- OAuth / SSO (optional) ---
+            {{- if .Values.oauth.enabled }}
+            - name: POSTIZ_GENERIC_OAUTH
+              value: "true"
+            - name: NEXT_PUBLIC_POSTIZ_OAUTH_DISPLAY_NAME
+              value: {{ .Values.oauth.displayName | quote }}
+            - name: NEXT_PUBLIC_POSTIZ_OAUTH_LOGO_URL
+              value: {{ .Values.oauth.logoUrl | quote }}
+            - name: POSTIZ_OAUTH_URL
+              value: {{ .Values.oauth.issuerUrl | quote }}
+            - name: POSTIZ_OAUTH_AUTH_URL
+              value: {{ .Values.oauth.authUrl | quote }}
+            - name: POSTIZ_OAUTH_TOKEN_URL
+              value: {{ .Values.oauth.tokenUrl | quote }}
+            - name: POSTIZ_OAUTH_USERINFO_URL
+              value: {{ .Values.oauth.userinfoUrl | quote }}
+            - name: POSTIZ_OAUTH_SCOPE
+              value: {{ .Values.oauth.scope | quote }}
+            - name: POSTIZ_OAUTH_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.oauth.existingSecret }}
+                  key: {{ .Values.oauth.clientIdKey }}
+            - name: POSTIZ_OAUTH_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.oauth.existingSecret }}
+                  key: {{ .Values.oauth.clientSecretKey }}
+            {{- else }}
+            - name: POSTIZ_GENERIC_OAUTH
+              value: "false"
+            {{- end }}
+
+            # --- Email (optional) ---
+            {{- if .Values.email.fromAddress }}
+            - name: EMAIL_FROM_ADDRESS
+              value: {{ .Values.email.fromAddress | quote }}
+            - name: EMAIL_FROM_NAME
+              value: {{ .Values.email.fromName | quote }}
+            {{- end }}
+            {{- if .Values.email.resendApiKeySecretName }}
+            - name: RESEND_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.email.resendApiKeySecretName }}
+                  key: resend-api-key
+            {{- end }}
+            - name: DISABLE_REGISTRATION
+              value: {{ .Values.email.disableRegistration | toString | quote }}
+
+            # --- OpenAI (optional) ---
+            {{- if .Values.openai.apiKeySecretName }}
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.openai.apiKeySecretName }}
+                  key: openai-api-key
+            {{- end }}
+
+            # --- Stripe (optional) ---
+            {{- if .Values.stripe.enabled }}
+            - name: STRIPE_PUBLISHABLE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.stripe.publishableKeySecretName }}
+                  key: stripe-publishable-key
+            - name: STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.stripe.secretKeySecretName }}
+                  key: stripe-secret-key
+            {{- end }}
+
+            # --- Required flags ---
+            - name: IS_GENERAL
+              value: "true"
+            - name: NX_ADD_PLUGINS
+              value: "false"
+
+            # --- Extra env vars ---
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+
+          volumeMounts:
+            {{- if and .Values.persistence.enabled (eq .Values.storageProvider "local") }}
+            - name: uploads
+              mountPath: {{ .Values.persistence.mountPath }}
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        {{- if and .Values.persistence.enabled (eq .Values.storageProvider "local") }}
+        - name: uploads
+          persistentVolumeClaim:
+            claimName: {{ include "postiz.fullname" . }}-uploads
+        {{- end }}
+        - name: tmp
+          emptyDir: {}

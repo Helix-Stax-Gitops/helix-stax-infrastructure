@@ -1,0 +1,41 @@
+# CloudNativePG database for Postiz
+# Creates a new DATABASE on the existing helix-pg CNPG cluster.
+# Does NOT create a new CNPG Cluster — reuses helix-pg.
+#
+# Apply BEFORE helm install:
+#   kubectl apply -f helm/postiz/templates/cnpg-database.yaml
+#
+# This creates secret: postiz-pg-app (namespace: database)
+# Then copy the secret to the automation namespace (see README).
+#
+# Requires: helix-pg CNPG cluster running in database namespace
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: postiz
+  namespace: database
+  labels:
+    app: postiz
+    managed-by: cloudnativepg
+spec:
+  name: postiz
+  owner: postiz_user
+  cluster:
+    name: helix-pg
+---
+# App user for Postiz
+apiVersion: postgresql.cnpg.io/v1
+kind: Pooler
+metadata:
+  name: postiz-pooler
+  namespace: database
+spec:
+  cluster:
+    name: helix-pg
+  instances: 1
+  type: rw
+  pgbouncer:
+    poolMode: transaction
+    parameters:
+      max_client_conn: "50"
+      default_pool_size: "10"
