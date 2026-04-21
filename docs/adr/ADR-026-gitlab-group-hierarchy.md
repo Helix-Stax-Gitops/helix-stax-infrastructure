@@ -61,12 +61,15 @@ Adopt **Option A** with these specifics:
 ```
 (GitLab instance — platform.helixstax.net)
 
-helix-stax/                     (THE COMPANY — CTGA, GTM, legal, website, internal apps)
+helix-stax/                     (THE COMPANY — CTGA, GTM, legal, website, internal apps, outreach)
 ├── website/                    (helixstax.com code — private repo, deploys to CF Pages)
 ├── ctga-framework/             (capability library, scoring methodology)
 ├── gtm-materials/              (brand, marketing, sales collateral)
 ├── legal-policies/             (templates, policies — NOT actual signed contracts)
-└── internal-apps/              (any app Helix Stax uses for itself — timesheets, etc.)
+├── internal-apps/              (any app Helix Stax uses for itself — timesheets, etc.)
+└── outreach/                   (Helix Stax's own lead-gen pipelines — NOT paying clients)
+    ├── hampton-roads/          (VA solar lead-gen pipeline)
+    └── dac-city/               (AZ solar lead-gen pipeline)
 
 platform/                       (shared infra that touches every project)
 ├── infrastructure/             (OpenTofu, Ansible, Helm values, cluster manifests)
@@ -80,14 +83,20 @@ agents/                         (agent ecosystem — first-class product line, s
 ├── automations/                (n8n workflows, automation scripts)
 └── sales-scripts/              (Dak City, client cold outreach copy)
 
-clients/                        (per-client delivery — ZERO membership on this parent)
-├── zena/
+clients/                        (PAYING client engagements only — NOT Helix Stax's own lead-gen)
+                                (ZERO membership on this parent group — isolation guarantee)
+├── zena/                       (UK — Zena Sheldon, lost-pet app; UK GDPR applies)
 │   ├── lost-pet-app/
 │   ├── website/                (client website, if engagement includes one)
 │   ├── contracts/              (signed PDFs — Wakeem only)
 │   └── ops/                    (client-specific runbooks, comms templates)
 └── {next-client}/
     └── ...
+
+# DISTINCTION: clients/ vs helix-stax/outreach/
+# - clients/ = signed-contract, revenue-generating engagements. One client per subgroup.
+# - helix-stax/outreach/ = Helix Stax's own marketing/lead-gen work, targeting markets
+#   (Hampton Roads, Dac City) to find FUTURE clients. No external user has access.
 
 products/                       (productized, multi-tenant offerings)
 ├── radar/
