@@ -1,0 +1,21 @@
+# Traefik v3 IngressRoute for CloudBeaver
+# Uses traefik.io/v1alpha1 CRD (NOT traefik.containo.us — retired in v3)
+# TLS terminated by Cloudflare Origin CA — no secretName section needed
+# Cloudflare tunnel (helix-hub-tunnel) must have route:
+#   cloudbeaver.helixstax.net -> http://cloudbeaver-cloudbeaver.tools.svc.cluster.local:8978
+# See: scripts/update-cf-tunnel-cloudbeaver.sh
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: cloudbeaver
+  namespace: tools
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`cloudbeaver.helixstax.net`)
+      kind: Rule
+      services:
+        - name: cloudbeaver
+          port: 8978

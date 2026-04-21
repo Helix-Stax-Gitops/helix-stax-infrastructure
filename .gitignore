@@ -31,4 +31,15 @@ Thumbs.db
 # Ansible — ignore embedded .git if present
 ansible/.git/
 ansible/collections/
+ansible/.collections/
+ansible/.wrangler/
+
+# Local temp directories
+tmp/
+backup/
+
+# OpenTofu plan outputs and local state in subdirectories
+opentofu/origin/
+*.plan
+
 # Signed commits enabled
