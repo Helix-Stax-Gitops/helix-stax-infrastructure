@@ -106,7 +106,7 @@ products/                       (productized, multi-tenant offerings)
 ├── radar/
 └── blockchain-ehr/
 
-public/                         (open-source releases — world-readable by definition)
+oss/                         (open-source releases — world-readable by definition)
 └── (empty initially — populated when Helix Stax opens a tool)
 
 experiments/                    (research, spikes, throwaway work — pre-graduation)
@@ -168,7 +168,7 @@ Every repo — no matter which group — ships with:
 
 ### Access patterns (RBAC)
 
-| Actor | `helix-stax/` | `platform/` | `agents/` | `clients/<theirs>` | `clients/<others>` | `products/` | `public/` | `experiments/` |
+| Actor | `helix-stax/` | `platform/` | `agents/` | `clients/<theirs>` | `clients/<others>` | `products/` | `oss/` | `experiments/` |
 |-------|---------------|-------------|-----------|--------------------|--------------------|-------------|-----------|----------------|
 | Wakeem | Owner | Owner | Owner | Owner | Owner | Owner | Owner | Owner |
 | Helix Stax engineer | Maintainer | Maintainer | Maintainer | Maintainer | No access | Maintainer | Maintainer | Developer |
@@ -198,7 +198,7 @@ Every repo — no matter which group — ships with:
 | `agents/` | ClickUp `01 Platform` → folder `07 Product & Strategy` (for agent ecosystem work) |
 | `clients/{name}/` | ClickUp `02 Delivery` → folder `{Client Name}` |
 | `products/` | ClickUp `01 Platform` → folder `07 Product & Strategy` (product roadmap sublist) |
-| `public/` | No ClickUp mapping — open-source work, tracked via GitHub-style issues on the repo itself |
+| `oss/` | No ClickUp mapping — open-source work, tracked via GitHub-style issues on the repo itself |
 | `experiments/` | ClickUp `01 Platform` → folder `07 Product & Strategy` (research sublist) |
 | `archive/` | No ClickUp mapping — archived ClickUp tasks link to archived repos via task custom field |
 
@@ -302,7 +302,7 @@ The mandatory per-repo baseline and group-level CI templates are the highest-lev
 
 All three of the original open questions have been answered by the user:
 
-1. **Group count**: **RESOLVED — nine top-level groups, `helix-stax/` is its own peer** (not a root wrapper). The GitLab instance IS Helix Stax; wrapping everything under a `helix-stax/` parent produces redundant paths (`helix-stax/helix-stax-infrastructure`). Top-level groups: `helix-stax/`, `platform/`, `agents/`, `clients/`, `products/`, `public/`, `experiments/`, `archive/`, and `business/` merges into `helix-stax/` rather than being its own top-level (CTGA + GTM + legal + website all sit under `helix-stax/` because they ARE the company's own business content).
+1. **Group count**: **RESOLVED — nine top-level groups, `helix-stax/` is its own peer** (not a root wrapper). The GitLab instance IS Helix Stax; wrapping everything under a `helix-stax/` parent produces redundant paths (`helix-stax/helix-stax-infrastructure`). Top-level groups: `helix-stax/`, `platform/`, `agents/`, `clients/`, `products/`, `oss/`, `experiments/`, `archive/`, and `business/` merges into `helix-stax/` rather than being its own top-level (CTGA + GTM + legal + website all sit under `helix-stax/` because they ARE the company's own business content).
 2. **HIPAA isolation trigger**: **RESOLVED — locked as default**. Stay in the shared instance until BAA explicitly requires physical isolation OR the client demands dedicated SOC 2 Type II evidence that a shared instance cannot produce. Neither condition is softer; the bar is deliberately high because a second GitLab instance is real operational cost (backup targets, certs, updates, runbook duplication).
 3. **Top-level `agents/` group**: **RESOLVED — standalone top-level**. Agent ecosystem is designed for eventual client-facing deployment; treating it as a first-class product line from day one avoids a future migration. Internal-only today does not change the architectural intent.
 
