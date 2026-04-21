@@ -68,7 +68,8 @@ helix-stax/                     (THE COMPANY — CTGA, GTM, legal, website, inte
 ├── legal-policies/             (templates, policies — NOT actual signed contracts)
 ├── internal-apps/              (any app Helix Stax uses for itself — timesheets, etc.)
 └── outreach/                   (Helix Stax's own lead-gen pipelines — NOT paying clients)
-    └── hampton-roads/          (VA solar lead-gen pipeline — Helix Stax hunting future clients)
+    └── hampton-roads/          (CTGA / consulting lead-gen — VA businesses with weak web presence,
+                                targeted for tech audit + service pitches)
 
 platform/                       (shared infra that touches every project)
 ├── infrastructure/             (OpenTofu, Ansible, Helm values, cluster manifests)
