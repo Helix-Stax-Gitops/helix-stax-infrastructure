@@ -1,0 +1,23 @@
+[Unit]
+Description=Restic backup failure alert for %i
+# Triggered automatically by restic-backup.service via OnFailure=
+# %i = the systemd instance (escaped unit name of the failed service)
+# Do NOT enable this unit manually — systemd activates it on failure only.
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The alert script runs as root (same context as the backup service)
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=restic-backup-alert
+
+# EnvironmentFile provides ROCKETCHAT_WEBHOOK when Option A is enabled.
+# This file may not exist on initial deploy — script handles absence gracefully.
+EnvironmentFile=-{{ restic_config_dir }}/alert.env
+
+ExecStart=/usr/local/bin/restic-backup-alert.sh %i

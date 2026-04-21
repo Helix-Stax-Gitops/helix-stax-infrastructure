@@ -4,8 +4,11 @@ Documentation=https://restic.readthedocs.io/
 # Fail loudly; don't silently succeed while B2 is unreachable
 After=network-online.target
 Wants=network-online.target
-# Wire a notification unit here once RocketChat alerts are configured:
-# OnFailure=restic-backup-notify@%n.service
+# OnFailure: systemd triggers the alert unit whenever this service exits non-zero.
+# %n expands to the full unit name (e.g. "restic-backup.service") which becomes
+# the instance argument (%i) inside the alert@.service template.
+# The alert unit is NOT enabled as a regular service — it only runs on failure.
+OnFailure=restic-backup-alert@%n.service
 
 [Service]
 Type=oneshot

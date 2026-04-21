@@ -143,6 +143,57 @@
     mode: "0644"
   notify: reload systemd daemon
 
+# -------------------------------------------------------------------------
+# OnFailure alert: alert script + service template
+# -------------------------------------------------------------------------
+# The alert unit (restic-backup-alert@.service) is NOT enabled as a regular
+# service. systemd instantiates it automatically via OnFailure= in the main
+# backup service unit. No Enable or Start call is needed here.
+#
+# Fork-bomb guard: the alert@.service unit itself has NO OnFailure= line,
+# so a failure in the alert script does not trigger another alert instance.
+#
+# Upgrade path to Option A (Rocket.Chat):
+#   1. Store webhook URL in secrets-vault as ROCKETCHAT_BACKUP_WEBHOOK_URL.
+#   2. Pass rocketchat_backup_webhook_url var to this playbook.
+#   3. Ansible renders /etc/restic/alert.env with ROCKETCHAT_WEBHOOK set.
+#   4. Alert script automatically switches to webhook mode on next failure.
+- name: Render restic-backup-alert script
+  ansible.builtin.template:
+    src: restic-backup-alert.sh.j2
+    dest: /usr/local/bin/restic-backup-alert.sh
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Render restic-backup-alert systemd service template unit
+  ansible.builtin.template:
+    src: restic-backup-alert@.service.j2
+    dest: /etc/systemd/system/restic-backup-alert@.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reload systemd daemon
+
+- name: Ensure /var/lib/restic marker directory exists
+  ansible.builtin.file:
+    path: /var/lib/restic
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Render alert.env (Rocket.Chat webhook — optional upgrade path)
+  # Only rendered when rocketchat_backup_webhook_url is provided.
+  # When absent, alert.env exists but is empty — script falls back to Option B.
+  ansible.builtin.template:
+    src: alert.env.j2
+    dest: "{{ restic_config_dir }}/alert.env"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
 - name: Flush handlers to apply systemd reload before proceeding
   ansible.builtin.meta: flush_handlers
 

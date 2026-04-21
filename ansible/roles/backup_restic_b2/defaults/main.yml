@@ -59,3 +59,13 @@ restic_b2_s3_endpoint: https://s3.us-east-005.backblazeb2.com
 restic_b2_account_id: ""
 restic_b2_application_key: ""
 restic_password: ""
+
+# Optional: Rocket.Chat incoming webhook URL for failure notifications.
+# When set, the alert script sends a message to the configured channel.
+# When empty (default), alert falls back to Option B:
+#   - writes /var/lib/restic/LAST_FAILURE (structured JSON)
+#   - emits syslog line: syslog_identifier=restic-backup-alert level=daemon.err
+# To enable, pass at playbook runtime:
+#   -e rocketchat_backup_webhook_url="${ROCKETCHAT_BACKUP_WEBHOOK_URL}"
+# Store the webhook URL in secrets-vault as ROCKETCHAT_BACKUP_WEBHOOK_URL.
+rocketchat_backup_webhook_url: ""

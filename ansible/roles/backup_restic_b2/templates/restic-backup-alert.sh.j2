@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# =============================================================================
+# restic-backup-alert.sh — OnFailure notification hook for restic-backup.service
+# Managed by Ansible (roles/backup_restic_b2). Manual edits will be overwritten.
+# Host: {{ inventory_hostname }}
+#
+# Invoked by: systemd OnFailure= from restic-backup-alert@.service
+# Argument $1: escaped unit name of the failed service (e.g. "restic-backup.service")
+#
+# Behaviour:
+#   Option B (default, no external dependency):
+#     - Writes /var/lib/restic/LAST_FAILURE with timestamp + structured payload
+#     - Emits a tagged syslog line detectable by log scrapers
+#
+#   Option A (Rocket.Chat, activated when ROCKETCHAT_WEBHOOK is set):
+#     - Posts JSON to webhook with host, service, and last 20 journal lines
+#     - Uses jq for safe JSON construction (avoids shell injection)
+#
+# Fork-bomb guard:
+#   This script does NOT have OnFailure= set on its own service unit.
+#   If the alert script itself fails, systemd logs the failure to the journal
+#   and does NOT trigger another instance of this script.
+# =============================================================================
+set -euo pipefail
+
+FAILED_UNIT="${1:-restic-backup.service}"
+HOSTNAME="{{ inventory_hostname }}"
+TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+MARKER_DIR="/var/lib/restic"
+MARKER_FILE="${MARKER_DIR}/LAST_FAILURE"
+
+# ---------------------------------------------------------------------------
+# Ensure marker directory exists (may not exist on first failure)
+# ---------------------------------------------------------------------------
+mkdir -p "${MARKER_DIR}"
+
+# ---------------------------------------------------------------------------
+# Capture last 20 lines of the failed unit's journal (non-fatal if unavailable)
+# ---------------------------------------------------------------------------
+JOURNAL_TAIL="$(journalctl -u "${FAILED_UNIT}" -n 20 --no-pager --output=short-iso 2>/dev/null || echo '(journal unavailable)')"
+
+# ---------------------------------------------------------------------------
+# Option B: Write persistent failure marker
+# Always runs regardless of whether Rocket.Chat webhook is configured.
+# Monitoring stack can alert on /var/lib/restic/LAST_FAILURE presence.
+# ---------------------------------------------------------------------------
+cat > "${MARKER_FILE}" <<EOF
+{
+  "ts": "${TIMESTAMP}",
+  "host": "${HOSTNAME}",
+  "failed_unit": "${FAILED_UNIT}",
+  "journal_tail": $(echo "${JOURNAL_TAIL}" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
+}
+EOF
+
+# Emit a tagged syslog line with structured key=value pairs for log scrapers.
+# Prometheus loki/promtail can pick this up with: {syslog_identifier="restic-backup-alert"}
+logger -t restic-backup-alert -p daemon.err \
+  "restic_backup_failed host=${HOSTNAME} unit=${FAILED_UNIT} ts=${TIMESTAMP} marker=${MARKER_FILE}"
+
+# ---------------------------------------------------------------------------
+# Option A: Rocket.Chat webhook notification (enabled when ROCKETCHAT_WEBHOOK
+# is set in {{ restic_config_dir }}/alert.env).
+#
+# To enable:
+#   1. Create a Rocket.Chat incoming webhook for the #alerts channel.
+#   2. Add the URL to secrets-vault as ROCKETCHAT_BACKUP_WEBHOOK_URL.
+#   3. Run Ansible to render alert.env:
+#        ansible-playbook playbooks/install-backup.yml \
+#          -e target_hosts=prod_origin_hardened \
+#          -e rocketchat_backup_webhook_url="${ROCKETCHAT_BACKUP_WEBHOOK_URL}"
+#   4. The next failure will post to Rocket.Chat automatically.
+# ---------------------------------------------------------------------------
+if [[ -n "${ROCKETCHAT_WEBHOOK:-}" ]]; then
+  # Use jq to build safe JSON — avoids embedding raw log lines via string concat
+  PAYLOAD="$(jq -n \
+    --arg host "${HOSTNAME}" \
+    --arg svc "${FAILED_UNIT}" \
+    --arg ts "${TIMESTAMP}" \
+    --arg journal "${JOURNAL_TAIL}" \
+    '{text: ":red_circle: *Backup FAILED* on `\($host)` — `\($svc)`\nTime: \($ts)\n```\n\($journal)\n```"}'
+  )"
+
+  HTTP_CODE="$(curl -sS -o /dev/null -w '%{http_code}' \
+    -X POST "${ROCKETCHAT_WEBHOOK}" \
+    -H 'Content-Type: application/json' \
+    -d "${PAYLOAD}"
+  )"
+
+  if [[ "${HTTP_CODE}" != "200" ]]; then
+    logger -t restic-backup-alert -p daemon.warn \
+      "rocketchat_webhook_failed host=${HOSTNAME} http_code=${HTTP_CODE}"
+    # Not fatal — fallback to Option B (already written above)
+  else
+    logger -t restic-backup-alert -p daemon.info \
+      "rocketchat_alert_sent host=${HOSTNAME} unit=${FAILED_UNIT}"
+  fi
+fi
+
+exit 0
