@@ -68,8 +68,7 @@ helix-stax/                     (THE COMPANY — CTGA, GTM, legal, website, inte
 ├── legal-policies/             (templates, policies — NOT actual signed contracts)
 ├── internal-apps/              (any app Helix Stax uses for itself — timesheets, etc.)
 └── outreach/                   (Helix Stax's own lead-gen pipelines — NOT paying clients)
-    ├── hampton-roads/          (VA solar lead-gen pipeline)
-    └── dac-city/               (AZ solar lead-gen pipeline)
+    └── hampton-roads/          (VA solar lead-gen pipeline — Helix Stax hunting future clients)
 
 platform/                       (shared infra that touches every project)
 ├── infrastructure/             (OpenTofu, Ansible, Helm values, cluster manifests)
@@ -90,6 +89,10 @@ clients/                        (PAYING client engagements only — NOT Helix St
 │   ├── website/                (client website, if engagement includes one)
 │   ├── contracts/              (signed PDFs — Wakeem only)
 │   └── ops/                    (client-specific runbooks, comms templates)
+├── dac-city/                   (AZ — solar campaign client; cold-call scripts belong here)
+│   ├── solar-campaign/
+│   ├── contracts/
+│   └── ops/
 └── {next-client}/
     └── ...
 
