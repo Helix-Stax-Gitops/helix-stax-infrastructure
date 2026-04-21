@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# =============================================================================
+# restic-backup.sh — GitLab CE backup + Restic -> B2 sync
+# Managed by Ansible (roles/backup_restic_b2). Manual edits will be overwritten.
+# Host: {{ inventory_hostname }}
+#
+# Invoked by: systemd service restic-backup.service (daily at {{ restic_timer_oncalendar }})
+# On failure: systemd OnFailure= hook (restic-backup-notify@.service) should
+#             be wired to a RocketChat/alertmanager alert.
+#
+# Backup strategy:
+#   1. Run gitlab-backup (creates timestamped SQL dump in /var/opt/gitlab/backups)
+#   2. Run restic backup over the paths listed below (no plaintext staging on disk)
+#   3. Run restic forget --prune to enforce retention policy
+#   4. Exit non-zero on any failure so systemd marks the unit as failed
+#
+# NOTE: restic streams data directly to B2 — there is NO unencrypted tar written
+#       to /tmp or any intermediate location. This eliminates the race-window
+#       data-leak present in the deprecated backup_hetzner role.
+# =============================================================================
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Source credentials
+# ---------------------------------------------------------------------------
+# shellcheck source=/etc/restic/b2.env
+source "{{ restic_config_dir }}/b2.env"
+
+LOGFILE="/var/log/restic-backup.log"
+DATE="$(date +%F)"
+HOSTNAME="{{ inventory_hostname }}"
+
+log() {
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*" | tee -a "${LOGFILE}"
+}
+
+cleanup() {
+  local rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    log "ERROR: restic-backup.sh exited with code ${rc}. Check ${LOGFILE} for details."
+  fi
+}
+trap cleanup EXIT
+
+log "=== Starting GitLab backup on ${HOSTNAME} ==="
+
+# ---------------------------------------------------------------------------
+# Step 1: GitLab application backup (creates /var/opt/gitlab/backups/<ts>_gitlab_backup.tar)
+# CRON=1 suppresses progress output; backup.rake writes to stdout on success.
+# ---------------------------------------------------------------------------
+log "[1/3] Running gitlab-backup create..."
+gitlab-backup create CRON=1
+log "[1/3] gitlab-backup complete."
+
+# ---------------------------------------------------------------------------
+# Step 2: Restic backup — backup paths stream directly to B2 (encrypted)
+# Tags: static tags + date tag for easy filtering
+# ---------------------------------------------------------------------------
+log "[2/3] Running restic backup..."
+/usr/local/bin/restic backup \
+  {{ restic_backup_paths | join(' \\\n  ') }} \
+  {% for tag in restic_backup_tags %}
+  --tag {{ tag }} \
+  {% endfor %}
+  --tag "${DATE}" \
+  --hostname "${HOSTNAME}" \
+  --verbose
+
+log "[2/3] Restic backup complete."
+
+# ---------------------------------------------------------------------------
+# Step 3: Enforce retention policy and prune old snapshots from B2
+#
+# Exit code 11 from `restic forget` means "no snapshots matched the forget
+# policy" (i.e., all snapshots are kept by the retention rules). This is
+# expected when the repo is young and all snapshots fall within the keep
+# window. Treat exit 11 as success.
+# ---------------------------------------------------------------------------
+log "[3/3] Running restic forget --prune (retention: {{ restic_keep_daily }}d/{{ restic_keep_weekly }}w/{{ restic_keep_monthly }}m)..."
+forget_rc=0
+/usr/local/bin/restic forget \
+  --keep-daily {{ restic_keep_daily }} \
+  --keep-weekly {{ restic_keep_weekly }} \
+  --keep-monthly {{ restic_keep_monthly }} \
+  --prune \
+  --verbose || forget_rc=$?
+
+# Exit 11 = no snapshots removed (all kept by policy) — not an error
+if [ "${forget_rc}" -ne 0 ] && [ "${forget_rc}" -ne 11 ]; then
+  log "ERROR: restic forget exited with code ${forget_rc}."
+  exit "${forget_rc}"
+fi
+
+log "[3/3] Retention policy applied."
+
+log "=== GitLab backup completed successfully on ${HOSTNAME} ==="

@@ -1,0 +1,13 @@
+[Unit]
+Description=Restic backup timer — GitLab CE to Backblaze B2 (daily)
+Documentation=https://restic.readthedocs.io/
+
+[Timer]
+# Run daily at 02:00 UTC (off-peak for GitLab activity)
+OnCalendar={{ restic_timer_oncalendar }}
+# If a run was missed (system was down), catch up within 1 hour
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

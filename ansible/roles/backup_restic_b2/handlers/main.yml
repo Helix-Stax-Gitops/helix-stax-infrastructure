@@ -1,0 +1,10 @@
+---
+- name: reload systemd daemon
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: enable restic timer
+  ansible.builtin.systemd:
+    name: "{{ restic_timer_name }}"
+    enabled: true
+    state: started

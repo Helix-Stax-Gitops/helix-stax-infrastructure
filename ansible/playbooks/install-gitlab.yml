@@ -1,0 +1,206 @@
+---
+# =============================================================================
+# Helix Stax - Install GitLab CE (systemd service, not Helm)
+# =============================================================================
+#
+# Installs GitLab CE as a native systemd service.
+# GitLab's bundled nginx listens on port 80 bound to 127.0.0.1 ONLY.
+# cloudflared (host-local systemd service) reaches GitLab over loopback.
+# Cloudflare terminates TLS — GitLab never touches certs.
+#
+# Usage:
+#   # OVH origin (default):
+#   ansible-playbook playbooks/install-gitlab.yml -e target_hosts=prod_origin
+#
+#   # Legacy Hetzner CP:
+#   ansible-playbook playbooks/install-gitlab.yml -e target_hosts=prod_cp
+#
+#   # Dry-run:
+#   ansible-playbook playbooks/install-gitlab.yml -e target_hosts=prod_origin --check
+#
+#   # Reconfigure only (no package install):
+#   ansible-playbook playbooks/install-gitlab.yml -e target_hosts=prod_origin --tags configure
+#
+# Variables:
+#   target_hosts            - Inventory group to target (required; no default)
+#   gitlab_external_url     - Public HTTPS URL (Cloudflare-terminated) — from host_vars
+#   gitlab_root_password    - Initial root password — sourced from env var (mandatory):
+#                             GITLAB_ROOT_PASSWORD_INITIAL
+#                             DO NOT hardcode. DO NOT commit. Fetched from secrets-vault.
+#   gitlab_registry_enabled - Enable container registry (true/false) — from host_vars
+#
+# Pre-requisites:
+#   - Server is hardened (SELinux enforcing, SSH on 2222, CrowdSec active)
+#   - cloudflared installed as systemd service on the target host
+#   - GITLAB_ROOT_PASSWORD_INITIAL exported in the calling shell (from secrets-vault)
+# =============================================================================
+
+- name: Install GitLab CE
+  hosts: "{{ target_hosts | mandatory }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    # gitlab_root_password: sourced from environment — NEVER hardcode this value.
+    # Export GITLAB_ROOT_PASSWORD_INITIAL in your shell before running this playbook:
+    #   export GITLAB_ROOT_PASSWORD_INITIAL="$(bash ~/.claude/scripts/fetch-secret.sh GITLAB_ROOT_PASSWORD_INITIAL)"
+    # The | mandatory filter will cause Ansible to fail loudly if the env var is not set.
+    gitlab_root_password: "{{ lookup('env', 'GITLAB_ROOT_PASSWORD_INITIAL') | mandatory }}"
+    # Package repository
+    gitlab_repo_script_url: "https://packages.gitlab.com/install/repositories/gitlab/gitlab-ce/script.rpm.sh"
+    gitlab_package: "gitlab-ce"
+    # All other vars (gitlab_external_url, gitlab_registry_external_url,
+    # gitlab_nginx_listen_port, gitlab_registry_enabled) come from host_vars.
+
+  pre_tasks:
+    - name: Display target information
+      ansible.builtin.debug:
+        msg: >-
+          Installing GitLab CE on {{ inventory_hostname }} ({{ ansible_host }}).
+          External URL: {{ gitlab_external_url }}
+          nginx listen port: {{ gitlab_nginx_listen_port }}
+          Registry: {{ gitlab_registry_enabled }}
+
+    - name: Ensure curl is installed (needed for repo script)
+      ansible.builtin.dnf:
+        name: curl
+        state: present
+
+  tasks:
+
+    # -------------------------------------------------------------------------
+    # BLOCK 1: Package repository setup
+    # -------------------------------------------------------------------------
+    - name: Check if GitLab repo is already configured
+      ansible.builtin.stat:
+        path: /etc/yum.repos.d/gitlab_gitlab-ce.repo
+      register: gitlab_repo_stat
+
+    - name: Download and run GitLab CE repo setup script
+      ansible.builtin.shell:
+        cmd: "curl -sS {{ gitlab_repo_script_url }} | bash"
+        creates: /etc/yum.repos.d/gitlab_gitlab-ce.repo
+      when: not gitlab_repo_stat.stat.exists
+      tags: [install]
+
+    # -------------------------------------------------------------------------
+    # BLOCK 2: Install GitLab CE package
+    # This can take 5-10 minutes on first install — runs reconfigure internally.
+    # EXTERNAL_URL is set here so the initial gitlab.rb is correct.
+    # -------------------------------------------------------------------------
+    - name: Install GitLab CE package
+      ansible.builtin.dnf:
+        name: "{{ gitlab_package }}"
+        state: present
+      environment:
+        EXTERNAL_URL: "{{ gitlab_external_url }}"
+      tags: [install]
+      register: gitlab_package_install
+      notify: reconfigure gitlab
+
+    # -------------------------------------------------------------------------
+    # BLOCK 3: Configure gitlab.rb
+    # We write our own config on top of the package-provided defaults.
+    # Only settings that differ from defaults need to be specified.
+    # -------------------------------------------------------------------------
+    - name: Write /etc/gitlab/gitlab.rb
+      ansible.builtin.template:
+        src: ../templates/gitlab.rb.j2
+        dest: /etc/gitlab/gitlab.rb
+        owner: root
+        group: root
+        mode: "0600"
+        backup: true
+      tags: [configure]
+      notify: reconfigure gitlab
+
+    # -------------------------------------------------------------------------
+    # BLOCK 4: SELinux — allow nginx to bind port 80
+    # GitLab's bundled nginx runs as the gitlab-www user.
+    # Port 80 is privileged; SELinux needs an explicit allow.
+    # -------------------------------------------------------------------------
+    - name: Allow nginx to bind port 80 (SELinux)
+      ansible.builtin.command:
+        cmd: "semanage port -a -t http_port_t -p tcp 80"
+      register: semanage_result
+      failed_when:
+        - semanage_result.rc != 0
+        - "'already defined' not in semanage_result.stderr"
+      changed_when: semanage_result.rc == 0
+      tags: [selinux]
+
+    - name: Allow httpd to connect to network (SELinux — needed for Workhorse/Gitaly)
+      ansible.posix.seboolean:
+        name: httpd_can_network_connect
+        state: true
+        persistent: true
+      tags: [selinux]
+
+    # -------------------------------------------------------------------------
+    # BLOCK 5: Firewall — intentionally NO port 80 or 5050 rule
+    #
+    # Ports 80 and 5050 are bound to 127.0.0.1 only via nginx['listen_addresses']
+    # and registry_nginx['listen_addresses'] in gitlab.rb.j2.
+    # cloudflared (host-local systemd service) reaches them over loopback.
+    # Opening 80/tcp or 5050/tcp in firewalld would defeat this constraint by
+    # allowing any host that reaches the public IP to access GitLab HTTP directly.
+    #
+    # Do NOT add firewalld rules for ports 80 or 5050 here. If you need to
+    # debug nginx connectivity, use: curl -v http://127.0.0.1/-/health (on host).
+    # -------------------------------------------------------------------------
+
+    # -------------------------------------------------------------------------
+    # BLOCK 6: Flush handlers — run gitlab-ctl reconfigure if triggered
+    # We flush here so subsequent verification steps see a fully configured instance.
+    # -------------------------------------------------------------------------
+    - name: Flush handlers (run gitlab-ctl reconfigure if needed)
+      ansible.builtin.meta: flush_handlers
+      tags: [configure]
+
+    # -------------------------------------------------------------------------
+    # BLOCK 7: Verify GitLab is running
+    # -------------------------------------------------------------------------
+    - name: Wait for GitLab to accept HTTP connections
+      ansible.builtin.uri:
+        url: "http://localhost:{{ gitlab_nginx_listen_port }}/-/health"
+        method: GET
+        status_code: [200, 302]
+        timeout: 10
+      register: gitlab_health
+      retries: 18
+      delay: 10
+      until: gitlab_health.status in [200, 302]
+      tags: [verify]
+
+    - name: GitLab health check result
+      ansible.builtin.debug:
+        msg: >-
+          GitLab responded with HTTP {{ gitlab_health.status }} on
+          http://localhost:{{ gitlab_nginx_listen_port }}/-/health.
+          Service is up.
+      tags: [verify]
+
+    - name: Confirm gitlab-ctl status (all services green)
+      ansible.builtin.command:
+        cmd: gitlab-ctl status
+      register: gitlab_ctl_status
+      changed_when: false
+      tags: [verify]
+
+    - name: Display gitlab-ctl status
+      ansible.builtin.debug:
+        var: gitlab_ctl_status.stdout_lines
+      tags: [verify]
+
+  # ---------------------------------------------------------------------------
+  # HANDLERS
+  # ---------------------------------------------------------------------------
+  handlers:
+    - name: reconfigure gitlab
+      ansible.builtin.command:
+        cmd: gitlab-ctl reconfigure
+      register: reconfigure_result
+      changed_when: true
+      # reconfigure can take 3-5 minutes
+      async: 600
+      poll: 15

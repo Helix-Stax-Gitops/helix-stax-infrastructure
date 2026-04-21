@@ -1,0 +1,263 @@
+---
+# ==============================================================================
+# backup_restic_b2 — Restic backup to Backblaze B2
+#
+# Replaces: roles/backup_hetzner (DEPRECATED — see that role's README)
+#
+# What this role does:
+#   1. Ensures EPEL is available (restic is in EPEL on AlmaLinux 9)
+#   2. Installs restic via dnf
+#   3. Creates /etc/restic/ with 0700/root:root permissions
+#   4. Renders /etc/restic/b2.env (B2 creds + restic password), mode 0600
+#   5. Renders /usr/local/bin/restic-backup.sh, mode 0700/root:root
+#   6. Renders systemd service + timer units
+#   7. Initialises the restic repository idempotently (checks first)
+#   8. Runs first backup to verify connectivity
+#   9. Enables and starts the timer
+#
+# Idempotency: every step uses `creates:`, `stat:` checks, or `register/when`
+# guards so it is safe to re-run.
+# ==============================================================================
+
+- name: Validate required vars are set
+  ansible.builtin.assert:
+    that:
+      - restic_b2_account_id | length > 0
+      - restic_b2_application_key | length > 0
+      - restic_password | length > 0
+    fail_msg: >-
+      restic_b2_account_id, restic_b2_application_key, and restic_password
+      must all be non-empty. Source them from Cloudflare secrets-vault at
+      playbook runtime via environment variable lookups.
+  no_log: true
+
+# -------------------------------------------------------------------------
+# restic binary install (direct from GitHub releases)
+#
+# restic is not available in EPEL 9 for AlmaLinux 9.x. Install the official
+# static binary from GitHub releases instead. The binary is self-updating
+# via `restic self-update` — no package manager required after initial deploy.
+# -------------------------------------------------------------------------
+- name: Check if restic is already installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/restic
+  register: restic_binary
+
+- name: Install restic binary from GitHub releases
+  when: not restic_binary.stat.exists
+  block:
+    - name: Fetch latest restic release metadata
+      ansible.builtin.uri:
+        url: https://api.github.com/repos/restic/restic/releases/latest
+        return_content: true
+        headers:
+          Accept: application/vnd.github+json
+      register: restic_release_info
+
+    - name: Set restic version fact
+      ansible.builtin.set_fact:
+        restic_version: "{{ restic_release_info.json.tag_name | regex_replace('^v', '') }}"
+
+    - name: Download restic binary (linux_amd64 bz2)
+      ansible.builtin.get_url:
+        url: "https://github.com/restic/restic/releases/download/v{{ restic_version }}/restic_{{ restic_version }}_linux_amd64.bz2"
+        dest: "/tmp/restic_{{ restic_version }}_linux_amd64.bz2"
+        mode: "0644"
+
+    - name: Decompress restic binary (python3 bz2 module — no bzip2 cli needed)
+      ansible.builtin.shell:
+        cmd: "python3 -c 'import bz2,sys; open(sys.argv[2],\"wb\").write(bz2.open(sys.argv[1]).read())' /tmp/restic_{{ restic_version }}_linux_amd64.bz2 /tmp/restic_{{ restic_version }}_linux_amd64"
+        creates: "/tmp/restic_{{ restic_version }}_linux_amd64"
+
+    - name: Install restic binary to /usr/local/bin
+      ansible.builtin.copy:
+        src: "/tmp/restic_{{ restic_version }}_linux_amd64"
+        dest: /usr/local/bin/restic
+        owner: root
+        group: root
+        mode: "0755"
+        remote_src: true
+
+    - name: Clean up decompressed temp binary
+      ansible.builtin.file:
+        path: "/tmp/restic_{{ restic_version }}_linux_amd64"
+        state: absent
+
+- name: Verify restic binary works
+  ansible.builtin.command:
+    cmd: /usr/local/bin/restic version
+  register: restic_version_check
+  changed_when: false
+
+- name: Display restic version
+  ansible.builtin.debug:
+    msg: "Restic installed: {{ restic_version_check.stdout }}"
+
+# -------------------------------------------------------------------------
+# Config directory and files
+# -------------------------------------------------------------------------
+- name: Create /etc/restic/ directory (0700 root)
+  ansible.builtin.file:
+    path: "{{ restic_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Render B2 environment file (0600 root)
+  ansible.builtin.template:
+    src: restic.env.j2
+    dest: "{{ restic_config_dir }}/b2.env"
+    owner: root
+    group: root
+    mode: "0600"
+    backup: false
+  no_log: true
+
+- name: Render restic backup script
+  ansible.builtin.template:
+    src: restic-backup.sh.j2
+    dest: "{{ restic_script_path }}"
+    owner: root
+    group: root
+    mode: "0700"
+
+# -------------------------------------------------------------------------
+# Systemd units
+# -------------------------------------------------------------------------
+- name: Render restic-backup systemd service unit
+  ansible.builtin.template:
+    src: restic-backup.service.j2
+    dest: "/etc/systemd/system/{{ restic_service_name }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reload systemd daemon
+
+- name: Render restic-backup systemd timer unit
+  ansible.builtin.template:
+    src: restic-backup.timer.j2
+    dest: "/etc/systemd/system/{{ restic_timer_name }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reload systemd daemon
+
+# -------------------------------------------------------------------------
+# OnFailure alert: alert script + service template
+# -------------------------------------------------------------------------
+# The alert unit (restic-backup-alert@.service) is NOT enabled as a regular
+# service. systemd instantiates it automatically via OnFailure= in the main
+# backup service unit. No Enable or Start call is needed here.
+#
+# Fork-bomb guard: the alert@.service unit itself has NO OnFailure= line,
+# so a failure in the alert script does not trigger another alert instance.
+#
+# Upgrade path to Option A (Rocket.Chat):
+#   1. Store webhook URL in secrets-vault as ROCKETCHAT_BACKUP_WEBHOOK_URL.
+#   2. Pass rocketchat_backup_webhook_url var to this playbook.
+#   3. Ansible renders /etc/restic/alert.env with ROCKETCHAT_WEBHOOK set.
+#   4. Alert script automatically switches to webhook mode on next failure.
+- name: Render restic-backup-alert script
+  ansible.builtin.template:
+    src: restic-backup-alert.sh.j2
+    dest: /usr/local/bin/restic-backup-alert.sh
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: Render restic-backup-alert systemd service template unit
+  ansible.builtin.template:
+    src: restic-backup-alert@.service.j2
+    dest: /etc/systemd/system/restic-backup-alert@.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: reload systemd daemon
+
+- name: Ensure /var/lib/restic marker directory exists
+  ansible.builtin.file:
+    path: /var/lib/restic
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Render alert.env (Rocket.Chat webhook — optional upgrade path)
+  # Only rendered when rocketchat_backup_webhook_url is provided.
+  # When absent, alert.env exists but is empty — script falls back to Option B.
+  ansible.builtin.template:
+    src: alert.env.j2
+    dest: "{{ restic_config_dir }}/alert.env"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Flush handlers to apply systemd reload before proceeding
+  ansible.builtin.meta: flush_handlers
+
+# -------------------------------------------------------------------------
+# Repository initialisation (idempotent)
+# -------------------------------------------------------------------------
+# Uses S3-compatible backend env vars (NOT native b2: backend env vars).
+# B2 API v3 (used by native b2: backend) is deprecated and returns 400.
+#
+# Shell-level idempotency: `restic init` exits rc=1 with stderr "already initialized"
+# on an existing repo. The `||` fallback calls `restic snapshots` to verify the repo
+# is accessible and exits 0 — making the whole task idempotent.
+# changed_when detects new repo creation via "created restic repository" in combined output.
+- name: Initialise restic repository (idempotent — already-initialized is not a failure)
+  ansible.builtin.shell:
+    cmd: >-
+      /usr/local/bin/restic init 2>&1 ||
+      /usr/local/bin/restic snapshots --no-lock > /dev/null 2>&1
+  register: restic_init_result
+  changed_when: "'created restic repository' in (restic_init_result.stdout | default(''))"
+  environment:
+    AWS_ACCESS_KEY_ID: "{{ restic_b2_account_id }}"
+    AWS_SECRET_ACCESS_KEY: "{{ restic_b2_application_key }}"
+    RESTIC_PASSWORD: "{{ restic_password }}"
+    RESTIC_REPOSITORY: "s3:{{ restic_b2_s3_endpoint }}/{{ restic_b2_bucket }}/{{ restic_b2_repo_path }}"
+  no_log: true
+
+# -------------------------------------------------------------------------
+# First backup run (verifies connectivity end-to-end)
+# -------------------------------------------------------------------------
+- name: Run first backup to verify B2 connectivity
+  ansible.builtin.command:
+    cmd: "{{ restic_script_path }}"
+  register: first_backup_result
+  changed_when: true
+  no_log: true
+
+- name: Display first backup summary (non-sensitive)
+  ansible.builtin.debug:
+    msg: >-
+      First backup completed. Return code: {{ first_backup_result.rc }}.
+      Check `restic snapshots` to verify snapshot was created.
+
+- name: Verify at least one snapshot exists after first backup
+  ansible.builtin.command:
+    cmd: /usr/local/bin/restic snapshots --json --no-lock
+  register: restic_verify_snapshots
+  changed_when: false
+  failed_when: >-
+    restic_verify_snapshots.rc != 0 or
+    (restic_verify_snapshots.stdout | from_json | length) == 0
+  environment:
+    AWS_ACCESS_KEY_ID: "{{ restic_b2_account_id }}"
+    AWS_SECRET_ACCESS_KEY: "{{ restic_b2_application_key }}"
+    RESTIC_PASSWORD: "{{ restic_password }}"
+    RESTIC_REPOSITORY: "s3:{{ restic_b2_s3_endpoint }}/{{ restic_b2_bucket }}/{{ restic_b2_repo_path }}"
+  no_log: true
+
+# -------------------------------------------------------------------------
+# Enable and start the timer
+# -------------------------------------------------------------------------
+- name: Enable and start restic backup timer
+  ansible.builtin.systemd:
+    name: "{{ restic_timer_name }}"
+    enabled: true
+    state: started
+  notify: enable restic timer
