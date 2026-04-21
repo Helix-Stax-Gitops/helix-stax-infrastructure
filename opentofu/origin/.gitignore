@@ -1,0 +1,6 @@
+# OpenTofu plan files — may contain sensitive output values
+*.plan
+.terraform/
+.terraform.lock.hcl
+terraform.tfstate
+terraform.tfstate.backup

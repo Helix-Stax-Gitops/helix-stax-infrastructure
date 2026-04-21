@@ -35,10 +35,14 @@ restic_script_path: /usr/local/bin/restic-backup.sh
 restic_service_name: restic-backup
 restic_timer_name: restic-backup.timer
 
-# B2 bucket and repository path.
-# RESTIC_REPOSITORY is assembled as: b2:<bucket>:<path>
+# B2 bucket, S3 endpoint, and repository path.
+# RESTIC_REPOSITORY is assembled as: s3:<endpoint>/<bucket>/<path>
+# Uses B2 S3-compatible API (NOT the native b2: backend — B2 deprecated API v3).
+# S3 endpoint format: https://s3.<region>.backblazeb2.com
+# To find your endpoint: b2_authorize_account API → s3ApiUrl field
 restic_b2_bucket: helixstax-origin-backups
 restic_b2_repo_path: origin/
+restic_b2_s3_endpoint: https://s3.us-east-005.backblazeb2.com
 
 # Vars that MUST be set in host_vars (or passed at playbook runtime).
 # These are intentionally blank here — role will fail if not overridden.

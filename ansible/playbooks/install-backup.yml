@@ -1,0 +1,55 @@
+---
+# =============================================================================
+# Helix Stax — Install Restic Backup (B2 backend)
+# =============================================================================
+#
+# Installs and configures restic nightly backups to Backblaze B2.
+# Targets OVH origin (GitLab CE host) by default.
+#
+# What this playbook does:
+#   1. Installs restic from EPEL
+#   2. Writes /etc/restic/b2.env (0600 root) with B2 credentials
+#   3. Deploys restic-backup.sh helper script
+#   4. Deploys systemd service + timer (daily at 02:00 UTC)
+#   5. Initialises the Restic repo in B2 (idempotent)
+#   6. Runs first backup to verify end-to-end connectivity
+#   7. Enables and starts the timer
+#
+# Usage:
+#   # Standard run (reads secrets from env vars):
+#   export B2_ORIGIN_ACCOUNT_ID=<scoped-key-id>
+#   export B2_ORIGIN_APPLICATION_KEY=<scoped-key-value>
+#   export RESTIC_PASSWORD_ORIGIN=<repo-password>
+#   ansible-playbook playbooks/install-backup.yml -e target_hosts=prod_origin_hardened
+#
+#   # Dry-run:
+#   ansible-playbook playbooks/install-backup.yml \
+#     -e target_hosts=prod_origin_hardened --check
+#
+# Required environment variables (sourced from Cloudflare secrets-vault):
+#   B2_ORIGIN_ACCOUNT_ID        — Backblaze B2 scoped application key ID
+#   B2_ORIGIN_APPLICATION_KEY   — Backblaze B2 scoped application key value
+#   RESTIC_PASSWORD_ORIGIN      — Restic repository encryption password
+#
+# Required extra vars:
+#   target_hosts  — Inventory group to target (no default — must be explicit)
+# =============================================================================
+
+- name: Install Restic backup to Backblaze B2
+  hosts: "{{ target_hosts }}"
+  become: true
+  gather_facts: true
+
+  vars:
+    # Secrets sourced from environment variables set by the operator before
+    # running this playbook. Never hardcode these values.
+    restic_b2_account_id: "{{ lookup('env', 'B2_ORIGIN_ACCOUNT_ID') | mandatory }}"
+    restic_b2_application_key: "{{ lookup('env', 'B2_ORIGIN_APPLICATION_KEY') | mandatory }}"
+    restic_password: "{{ lookup('env', 'RESTIC_PASSWORD_ORIGIN') | mandatory }}"
+
+    # B2 bucket and path — matches the Tofu-provisioned bucket name
+    restic_b2_bucket: helixstax-origin-backups
+    restic_b2_repo_path: origin/
+
+  roles:
+    - backup_restic_b2

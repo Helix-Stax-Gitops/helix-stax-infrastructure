@@ -32,17 +32,66 @@
   no_log: true
 
 # -------------------------------------------------------------------------
-# EPEL + restic package
+# restic binary install (direct from GitHub releases)
+#
+# restic is not available in EPEL 9 for AlmaLinux 9.x. Install the official
+# static binary from GitHub releases instead. The binary is self-updating
+# via `restic self-update` — no package manager required after initial deploy.
 # -------------------------------------------------------------------------
-- name: Ensure EPEL repository is enabled
-  ansible.builtin.dnf:
-    name: epel-release
-    state: present
+- name: Check if restic is already installed
+  ansible.builtin.stat:
+    path: /usr/local/bin/restic
+  register: restic_binary
 
-- name: Install restic from EPEL
-  ansible.builtin.dnf:
-    name: restic
-    state: present
+- name: Install restic binary from GitHub releases
+  when: not restic_binary.stat.exists
+  block:
+    - name: Fetch latest restic release metadata
+      ansible.builtin.uri:
+        url: https://api.github.com/repos/restic/restic/releases/latest
+        return_content: true
+        headers:
+          Accept: application/vnd.github+json
+      register: restic_release_info
+
+    - name: Set restic version fact
+      ansible.builtin.set_fact:
+        restic_version: "{{ restic_release_info.json.tag_name | regex_replace('^v', '') }}"
+
+    - name: Download restic binary (linux_amd64 bz2)
+      ansible.builtin.get_url:
+        url: "https://github.com/restic/restic/releases/download/v{{ restic_version }}/restic_{{ restic_version }}_linux_amd64.bz2"
+        dest: "/tmp/restic_{{ restic_version }}_linux_amd64.bz2"
+        mode: "0644"
+
+    - name: Decompress restic binary (python3 bz2 module — no bzip2 cli needed)
+      ansible.builtin.shell:
+        cmd: "python3 -c 'import bz2,sys; open(sys.argv[2],\"wb\").write(bz2.open(sys.argv[1]).read())' /tmp/restic_{{ restic_version }}_linux_amd64.bz2 /tmp/restic_{{ restic_version }}_linux_amd64"
+        creates: "/tmp/restic_{{ restic_version }}_linux_amd64"
+
+    - name: Install restic binary to /usr/local/bin
+      ansible.builtin.copy:
+        src: "/tmp/restic_{{ restic_version }}_linux_amd64"
+        dest: /usr/local/bin/restic
+        owner: root
+        group: root
+        mode: "0755"
+        remote_src: true
+
+    - name: Clean up decompressed temp binary
+      ansible.builtin.file:
+        path: "/tmp/restic_{{ restic_version }}_linux_amd64"
+        state: absent
+
+- name: Verify restic binary works
+  ansible.builtin.command:
+    cmd: /usr/local/bin/restic version
+  register: restic_version_check
+  changed_when: false
+
+- name: Display restic version
+  ansible.builtin.debug:
+    msg: "Restic installed: {{ restic_version_check.stdout }}"
 
 # -------------------------------------------------------------------------
 # Config directory and files
@@ -100,30 +149,25 @@
 # -------------------------------------------------------------------------
 # Repository initialisation (idempotent)
 # -------------------------------------------------------------------------
-- name: Check if restic repository is already initialised
-  ansible.builtin.command:
-    cmd: restic snapshots --no-lock
-  register: restic_snapshots_check
-  changed_when: false
-  failed_when: false
-  environment:
-    B2_ACCOUNT_ID: "{{ restic_b2_account_id }}"
-    B2_ACCOUNT_KEY: "{{ restic_b2_application_key }}"
-    RESTIC_PASSWORD: "{{ restic_password }}"
-    RESTIC_REPOSITORY: "b2:{{ restic_b2_bucket }}:{{ restic_b2_repo_path }}"
-  no_log: true
-
-- name: Initialise restic repository (only if not already initialised)
-  ansible.builtin.command:
-    cmd: restic init
+# Uses S3-compatible backend env vars (NOT native b2: backend env vars).
+# B2 API v3 (used by native b2: backend) is deprecated and returns 400.
+#
+# Shell-level idempotency: `restic init` exits rc=1 with stderr "already initialized"
+# on an existing repo. The `||` fallback calls `restic snapshots` to verify the repo
+# is accessible and exits 0 — making the whole task idempotent.
+# changed_when detects new repo creation via "created restic repository" in combined output.
+- name: Initialise restic repository (idempotent — already-initialized is not a failure)
+  ansible.builtin.shell:
+    cmd: >-
+      /usr/local/bin/restic init 2>&1 ||
+      /usr/local/bin/restic snapshots --no-lock > /dev/null 2>&1
   register: restic_init_result
-  changed_when: restic_init_result.rc == 0
-  when: restic_snapshots_check.rc != 0
+  changed_when: "'created restic repository' in (restic_init_result.stdout | default(''))"
   environment:
-    B2_ACCOUNT_ID: "{{ restic_b2_account_id }}"
-    B2_ACCOUNT_KEY: "{{ restic_b2_application_key }}"
+    AWS_ACCESS_KEY_ID: "{{ restic_b2_account_id }}"
+    AWS_SECRET_ACCESS_KEY: "{{ restic_b2_application_key }}"
     RESTIC_PASSWORD: "{{ restic_password }}"
-    RESTIC_REPOSITORY: "b2:{{ restic_b2_bucket }}:{{ restic_b2_repo_path }}"
+    RESTIC_REPOSITORY: "s3:{{ restic_b2_s3_endpoint }}/{{ restic_b2_bucket }}/{{ restic_b2_repo_path }}"
   no_log: true
 
 # -------------------------------------------------------------------------
@@ -144,17 +188,17 @@
 
 - name: Verify at least one snapshot exists after first backup
   ansible.builtin.command:
-    cmd: restic snapshots --json --no-lock
+    cmd: /usr/local/bin/restic snapshots --json --no-lock
   register: restic_verify_snapshots
   changed_when: false
   failed_when: >-
     restic_verify_snapshots.rc != 0 or
     (restic_verify_snapshots.stdout | from_json | length) == 0
   environment:
-    B2_ACCOUNT_ID: "{{ restic_b2_account_id }}"
-    B2_ACCOUNT_KEY: "{{ restic_b2_application_key }}"
+    AWS_ACCESS_KEY_ID: "{{ restic_b2_account_id }}"
+    AWS_SECRET_ACCESS_KEY: "{{ restic_b2_application_key }}"
     RESTIC_PASSWORD: "{{ restic_password }}"
-    RESTIC_REPOSITORY: "b2:{{ restic_b2_bucket }}:{{ restic_b2_repo_path }}"
+    RESTIC_REPOSITORY: "s3:{{ restic_b2_s3_endpoint }}/{{ restic_b2_bucket }}/{{ restic_b2_repo_path }}"
   no_log: true
 
 # -------------------------------------------------------------------------

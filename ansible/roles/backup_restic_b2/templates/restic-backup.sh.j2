@@ -2,7 +2,6 @@
 # =============================================================================
 # restic-backup.sh — GitLab CE backup + Restic -> B2 sync
 # Managed by Ansible (roles/backup_restic_b2). Manual edits will be overwritten.
-# Generated: {{ ansible_date_time.iso8601 }}
 # Host: {{ inventory_hostname }}
 #
 # Invoked by: systemd service restic-backup.service (daily at {{ restic_timer_oncalendar }})
@@ -58,7 +57,7 @@ log "[1/3] gitlab-backup complete."
 # Tags: static tags + date tag for easy filtering
 # ---------------------------------------------------------------------------
 log "[2/3] Running restic backup..."
-restic backup \
+/usr/local/bin/restic backup \
   {{ restic_backup_paths | join(' \\\n  ') }} \
   {% for tag in restic_backup_tags %}
   --tag {{ tag }} \
@@ -73,7 +72,7 @@ log "[2/3] Restic backup complete."
 # Step 3: Enforce retention policy and prune old snapshots from B2
 # ---------------------------------------------------------------------------
 log "[3/3] Running restic forget --prune (retention: {{ restic_keep_daily }}d/{{ restic_keep_weekly }}w/{{ restic_keep_monthly }}m)..."
-restic forget \
+/usr/local/bin/restic forget \
   --keep-daily {{ restic_keep_daily }} \
   --keep-weekly {{ restic_keep_weekly }} \
   --keep-monthly {{ restic_keep_monthly }} \
