@@ -1,0 +1,136 @@
+# ============================================================
+# cloudbeaver — Helm values
+# Chart: avisto/cloudbeaver 1.1.4 (CloudBeaver CE 26.0.1)
+# Namespace: tools
+# Node placement: workload=platform (helix-stax-cp, heart node — same node as Traefik)
+# TLS: Cloudflare Origin CA — terminated at Cloudflare edge, no cert-manager
+# Tunnel: helix-hub-tunnel routes cloudbeaver.helixstax.net -> this service
+#
+# Prerequisites:
+#   1. Create admin secret before deploying:
+#      kubectl create secret generic cloudbeaver-admin \
+#        -n tools \
+#        --from-literal=CB_ADMIN_NAME=cbadmin \
+#        --from-literal=CB_ADMIN_PASSWORD=<value from secrets-vault key CLOUDBEAVER_ADMIN_PASSWORD>
+#   2. Add cloudbeaver.helixstax.net route to cloudflared (see scripts/update-cf-tunnel-cloudbeaver.sh)
+# ============================================================
+
+cloudbeaver:
+  # -- Image --
+  # Pinned to 26.0.1 (chart appVersion). Update chart version to pull newer CB releases.
+  image:
+    registry: docker.io
+    repository: dbeaver/cloudbeaver
+    tag: "26.0.1"
+    pullPolicy: IfNotPresent
+
+  # -- Service --
+  service:
+    type: ClusterIP
+    ports:
+      http: 8978
+
+  # -- Resources --
+  # CloudBeaver CE is a Java app (Jetty). 256Mi is tight but sufficient for
+  # a single-user / low-concurrency admin tool. Bump to 512Mi if OOM observed.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+  # -- Persistence --
+  # 1Gi is sufficient: workspace stores connection configs, session data, UI prefs.
+  # CloudBeaver writes its workspace to /opt/cloudbeaver/workspace.
+  persistence:
+    enabled: true
+    storageClass: local-path
+    size: 1Gi
+    accessModes:
+      - ReadWriteOnce
+    mountPath: /opt/cloudbeaver/workspace
+
+  # -- Security context --
+  # Chart default runs as UID/GID 8978 (non-root). Keep as-is.
+  containerSecurityContext:
+    enabled: true
+    runAsUser: 8978
+    runAsGroup: 8978
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+    seccompProfile:
+      type: "RuntimeDefault"
+
+  podSecurityContext:
+    enabled: true
+    fsGroup: 8978
+    fsGroupChangePolicy: Always
+
+  # -- Node placement --
+  # Pinned to heart (helix-stax-cp, workload=platform).
+  # CloudBeaver connects to CNPG via ClusterIP (cross-namespace) — no WireGuard
+  # latency concern since it's an admin tool, not a latency-sensitive app.
+  # Placing on platform node keeps it co-located with Traefik for fast UI response.
+  nodeSelector:
+    workload: platform
+
+  tolerations: []
+  affinity: {}
+
+  # -- Environment variables --
+  # CB_ADMIN_NAME and CB_ADMIN_PASSWORD are injected from the cloudbeaver-admin secret.
+  # These are the initial admin credentials for first login.
+  # IMPORTANT: Change password via CloudBeaver UI after first login.
+  # CLOUDBEAVER_APP_ANONYMOUS_ACCESS_ENABLED: false — require login (no anonymous browsing)
+  extraEnvVarsSecret: cloudbeaver-admin
+  extraEnvVars:
+    - name: CLOUDBEAVER_APP_ANONYMOUS_ACCESS_ENABLED
+      value: "false"
+
+  # -- Health probes --
+  # CloudBeaver (Jetty) takes ~30-45s to start. initialDelaySeconds=60 is safe.
+  livenessProbe:
+    enabled: true
+    initialDelaySeconds: 60
+    periodSeconds: 15
+    timeoutSeconds: 5
+    failureThreshold: 5
+
+  readinessProbe:
+    enabled: true
+    initialDelaySeconds: 30
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 5
+
+  # -- Ingress --
+  # Disabled — we manage routing via Traefik IngressRoute CRD in templates/ingressroute.yaml
+  ingress:
+    enabled: false
+
+  # -- NetworkPolicy --
+  # Disabled — CloudBeaver needs egress to CNPG (database ns, port 5432) and
+  # ingress from Traefik. A NetworkPolicy would restrict both. Enable in a
+  # future security hardening pass with explicit rules:
+  #   ingress: from traefik namespace (kube-system) on 8978
+  #   egress: to database namespace on 5432, to kube-dns on 53
+  networkPolicy:
+    enabled: false
+
+  # -- Update strategy --
+  # Recreate required for ReadWriteOnce PVC (cannot have two pods mounting same volume)
+  updateStrategy:
+    type: Recreate
+
+  # -- Extra volumes/mounts --
+  # NOTE: CloudBeaver CE does not support pre-seeding connections via ConfigMap mounts
+  # because it writes internal H2 database files to the same workspace/.data/ directory.
+  # A read-only ConfigMap mount on that path causes AccessDeniedException on startup.
+  # Connections must be added via the CloudBeaver UI after first login.
+  # See: README.md — "Browsing Solar Leads" for step-by-step instructions.
+  extraVolumes: []
+  extraVolumeMounts: []
