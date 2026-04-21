@@ -1,0 +1,12 @@
+apiVersion: v2
+name: cloudbeaver
+description: CloudBeaver Community — self-hosted web-based database GUI with CNPG connection pre-configured
+type: application
+version: 0.1.0
+appVersion: "26.0.1"
+
+dependencies:
+  - name: cloudbeaver
+    version: "1.1.4"
+    repository: "https://avistotelecom.github.io/charts/"
+    alias: cloudbeaver

@@ -1,0 +1,112 @@
+# Qdrant — vector database for RAG/embeddings
+# Namespace: ai
+# NodeSelector: helix-stax-ai (forge)
+# Ports: 6333 (REST), 6334 (gRPC)
+# Service: ClusterIP only — accessed by Flowise and n8n internally
+# REST endpoint:  http://qdrant.ai.svc.cluster.local:6333
+# gRPC endpoint:  qdrant.ai.svc.cluster.local:6334
+#
+# Apply:
+#   kubectl apply -f k8s/ai/qdrant.yaml
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: qdrant-data
+  namespace: ai
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qdrant
+  namespace: ai
+  labels:
+    app: qdrant
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: qdrant
+  template:
+    metadata:
+      labels:
+        app: qdrant
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: helix-stax-ai
+      securityContext:
+        # Qdrant's image runs as root by default. The snapshots temp dir
+        # is written relative to /qdrant/. fsGroup=1000 ensures the PVC
+        # mount at /qdrant/storage is writable; snapshots path is redirected
+        # via env var to the PVC mount so root write works regardless.
+        fsGroup: 0
+        runAsNonRoot: false
+      containers:
+        - name: qdrant
+          image: qdrant/qdrant:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 6333
+              name: rest
+            - containerPort: 6334
+              name: grpc
+          env:
+            # Redirect snapshots and temp dirs inside the PVC so they are writable
+            - name: QDRANT__STORAGE__SNAPSHOTS_PATH
+              value: "/qdrant/storage/snapshots"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: 2000m
+              memory: 8Gi
+          volumeMounts:
+            - name: qdrant-data
+              mountPath: /qdrant/storage
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 6333
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 6333
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: qdrant-data
+          persistentVolumeClaim:
+            claimName: qdrant-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qdrant
+  namespace: ai
+  labels:
+    app: qdrant
+spec:
+  type: ClusterIP
+  selector:
+    app: qdrant
+  ports:
+    - name: rest
+      port: 6333
+      targetPort: 6333
+    - name: grpc
+      port: 6334
+      targetPort: 6334

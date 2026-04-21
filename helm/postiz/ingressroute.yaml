@@ -1,0 +1,28 @@
+# Postiz IngressRoute — standalone manifest
+# Apply if deploying outside of Helm (e.g. via Devtron raw manifest)
+# Namespace: automation
+# Host: postiz.helixstax.net
+#
+# Apply: kubectl apply -f helm/postiz/ingressroute.yaml
+#
+# Traefik v3 CRD: traefik.io/v1alpha1
+# TLS terminated by Cloudflare — no tls section
+# Cloudflare tunnel: postiz.helixstax.net -> http://heart:443 -> Traefik -> this route
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: postiz
+  namespace: automation
+  labels:
+    app.kubernetes.io/name: postiz
+    app.kubernetes.io/instance: postiz
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`postiz.helixstax.net`)
+      kind: Rule
+      services:
+        - name: postiz
+          namespace: automation
+          port: 5000

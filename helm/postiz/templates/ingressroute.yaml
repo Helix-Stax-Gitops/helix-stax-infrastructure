@@ -1,0 +1,20 @@
+# Traefik v3 IngressRoute for Postiz
+# Uses traefik.io/v1alpha1 CRD (NOT traefik.containo.us)
+# TLS terminated by Cloudflare — no TLS section needed
+# Cloudflare tunnel forwards to Traefik websecure entrypoint
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: {{ include "postiz.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "postiz.labels" . | nindent 4 }}
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`postiz.helixstax.net`)
+      kind: Rule
+      services:
+        - name: {{ include "postiz.fullname" . }}
+          port: {{ .Values.service.port }}

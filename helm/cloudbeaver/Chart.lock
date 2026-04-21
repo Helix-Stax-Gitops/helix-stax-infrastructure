@@ -1,0 +1,6 @@
+dependencies:
+- name: cloudbeaver
+  repository: https://avistotelecom.github.io/charts/
+  version: 1.1.4
+digest: sha256:f52b4c297439b79dc814f026b09f1714b701c991c583ca4b995ce2e80843918e
+generated: "2026-04-16T17:42:22.5344891-04:00"

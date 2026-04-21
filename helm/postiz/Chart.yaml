@@ -1,0 +1,15 @@
+apiVersion: v2
+name: postiz
+description: Postiz — open-source social media scheduling. Custom chart (no official Helm chart exists).
+type: application
+version: 0.1.0
+appVersion: "v2.21.4"
+keywords:
+  - postiz
+  - social-media
+  - scheduling
+home: https://postiz.com
+sources:
+  - https://github.com/gitroomhq/postiz-app
+maintainers:
+  - name: Helix Stax DevOps

@@ -1,0 +1,17 @@
+# ConfigMap for non-sensitive configuration — used for checksum annotation
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "postiz.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "postiz.labels" . | nindent 4 }}
+data:
+  FRONTEND_URL: {{ .Values.urls.frontend | quote }}
+  NEXT_PUBLIC_BACKEND_URL: {{ .Values.urls.backendPublic | quote }}
+  BACKEND_INTERNAL_URL: {{ .Values.urls.backendInternal | quote }}
+  STORAGE_PROVIDER: {{ .Values.storageProvider | quote }}
+  IS_GENERAL: "true"
+  NX_ADD_PLUGINS: "false"
+  DISABLE_REGISTRATION: {{ .Values.email.disableRegistration | toString | quote }}
+  POSTIZ_GENERIC_OAUTH: {{ .Values.oauth.enabled | toString | quote }}
