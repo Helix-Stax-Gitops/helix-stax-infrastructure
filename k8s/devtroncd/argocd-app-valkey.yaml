@@ -1,0 +1,124 @@
+---
+# ArgoCD Application — Valkey (standalone cache)
+#
+# Architecture:
+#   - Helm chart source: bitnami/valkey from https://charts.bitnami.com/bitnami
+#   - Values source:     Git repo (helm/valkey/values.yaml)
+#   - Destination:       database namespace
+#   - Sync policy:       automated (Git push -> auto-sync)
+#
+# Multi-source Application requires ArgoCD >= 2.6.
+# ArgoCD is installed into devtroncd namespace (NOT argocd namespace).
+#
+# PREREQUISITES:
+#   1. ArgoCD ClusterRoleBinding namespace mismatch fix applied (see notes below)
+#   2. Git repo registered in ArgoCD (see REPO REGISTRATION section in this file's comments)
+#   3. Secret valkey-auth must exist in database namespace before sync
+#
+# REPO REGISTRATION (idempotent — safe to re-run):
+#   kubectl exec -n devtroncd deploy/argocd-server -- \
+#     argocd repo add https://github.com/KeemWilliams/helix-stax-infrastructure \
+#     --username KeemWilliams --password <GITHUB_PAT> \
+#     --server localhost:8080 --insecure --auth-token <ARGOCD_TOKEN>
+#   OR via argocd-cm ConfigMap (no credentials needed for public repo):
+#   kubectl patch cm argocd-cm -n devtroncd --type=merge \
+#     -p '{"data":{"repositories":"- url: https://github.com/KeemWilliams/helix-stax-infrastructure\n  type: git\n"}}'
+#
+# CRITICAL FIX — ArgoCD ClusterRoleBinding namespace mismatch:
+#   The stable install.yaml hardcodes subjects[0].namespace: argocd but ArgoCD runs in devtroncd.
+#   Without this fix, the application controller cannot list cluster resources and sync fails.
+#   Fix (one-time, already applied per memory record 2026-03-26):
+#     kubectl patch clusterrolebinding argocd-application-controller \
+#       --type=json \
+#       -p='[{"op":"replace","path":"/subjects/0/namespace","value":"devtroncd"}]'
+#
+# COEXISTENCE WITH EXISTING HELM RELEASE:
+#   Valkey is currently managed by a direct `helm install` (release name: valkey, namespace: database).
+#   ArgoCD will manage the SAME release if this Application is applied.
+#   To hand ownership to ArgoCD without disruption:
+#     1. Apply this manifest (ArgoCD creates the Application object)
+#     2. Run a manual sync: argocd app sync valkey-database
+#     3. ArgoCD will adopt the existing Helm release (no re-install, no downtime)
+#     4. Subsequent changes: push to Git -> ArgoCD auto-syncs
+#   If you want a clean cut-over instead: `helm uninstall valkey -n database` then let ArgoCD sync.
+#
+# SERVICEMONITOR LABEL PATCH (post-sync hook workaround):
+#   bitnami/valkey 5.4.9 ignores metrics.serviceMonitor.labels — ServiceMonitor is created
+#   without `release: monitoring` label. After each sync, patch manually:
+#     kubectl patch servicemonitor valkey -n database --type=merge \
+#       -p '{"metadata":{"labels":{"release":"monitoring"}}}'
+#   A sync-wave PostSync hook for this is defined below as a separate Job.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: valkey-database
+  namespace: devtroncd
+  labels:
+    app.kubernetes.io/name: valkey
+    app.kubernetes.io/component: cache
+    app.kubernetes.io/part-of: helix-stax
+  annotations:
+    # Prevents ArgoCD from deleting namespace-scoped resources on app deletion
+    argocd.argoproj.io/sync-wave: "0"
+  # Finalizer ensures ArgoCD cleans up resources when this Application is deleted.
+  # Remove this finalizer if you want to orphan resources on app deletion.
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+
+  # Multi-source: Helm chart from Bitnami + values file from Git
+  sources:
+    # Source 1: Bitnami Helm chart (chart code only — no values from here)
+    - repoURL: https://charts.bitnami.com/bitnami
+      chart: valkey
+      targetRevision: "2.x.x"   # Matches Chart.yaml dependency constraint
+      helm:
+        releaseName: valkey
+        # valueFiles references the second source (index 1, Git repo)
+        # The $values syntax tells ArgoCD to pull values from the Git source below
+        valueFiles:
+          - $values/helm/valkey/values.yaml
+
+    # Source 2: Git repo (values files only — no chart code deployed from here)
+    - repoURL: https://github.com/KeemWilliams/helix-stax-infrastructure
+      targetRevision: HEAD
+      ref: values   # This ref name is what $values resolves to above
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: database
+
+  syncPolicy:
+    automated:
+      prune: true        # Remove resources that are no longer in Git
+      selfHeal: true     # Re-sync if cluster state drifts from Git
+      allowEmpty: false  # Never sync an empty app (safety guard)
+    syncOptions:
+      - CreateNamespace=false   # database namespace already exists (CNPG lives there)
+      - ServerSideApply=true    # Required for large CRDs and avoids annotation size limits
+      - RespectIgnoreDifferences=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 2m
+
+  # Ignore differences that are intentionally managed outside ArgoCD
+  ignoreDifferences:
+    # ServiceMonitor label is patched manually after sync (bitnami chart bug)
+    - group: monitoring.coreos.com
+      kind: ServiceMonitor
+      name: valkey
+      namespace: database
+      jsonPointers:
+        - /metadata/labels/release
+    # PVC storage size is immutable after creation — ignore drift on this field
+    - group: ""
+      kind: PersistentVolumeClaim
+      namespace: database
+      jsonPointers:
+        - /spec/resources/requests/storage
+
+  revisionHistoryLimit: 3

@@ -38,7 +38,7 @@
 #
 #   Database folder:
 #   - helix-stax-cloudnativepg-dashboard (ID: 20417) -> CloudNativePG
-#   - helix-stax-valkey-dashboard        (ID: 763)   -> Redis/Valkey (ready for when Valkey deploys)
+#   - helix-stax-valkey-dashboard        (custom)    -> Valkey (deployed via valkey-dashboard.yaml)
 #   - helix-stax-minio-dashboard         (ID: 13502) -> MinIO Dashboard
 #
 #   CI-CD folder:
@@ -74,3 +74,9 @@
 #
 #   Note: Dashboard 20485 is NOT CNPG — it's a Zabbix/Downdetector dashboard.
 #   The correct CNPG dashboard is 20417 (helix-stax-cloudnativepg-dashboard).
+#
+#   Valkey Dashboard:
+#   Community dashboard 763 (Redis Prometheus) was evaluated but requires chart.js plugins
+#   not available in our Grafana version. A custom dashboard was built instead:
+#   - File:  k8s/monitoring/valkey-dashboard.yaml (ConfigMap, grafana_folder: Database)
+#   - Alerts: k8s/monitoring/valkey-alerts.yaml (PrometheusRule, namespace: monitoring)

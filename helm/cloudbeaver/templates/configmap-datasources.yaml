@@ -1,0 +1,37 @@
+# CloudBeaver CNPG connection reference — NOT MOUNTED
+#
+# CloudBeaver CE writes its internal H2 database files to workspace/.data/ at startup.
+# Mounting a read-only ConfigMap into that directory causes AccessDeniedException and
+# a crash loop. This ConfigMap is kept as a reference for the connection parameters
+# that must be manually entered after first login.
+#
+# Connection to create manually:
+#   Name:     Solar Leads (CNPG prod)
+#   Type:     PostgreSQL
+#   Host:     helix-pg-rw.database.svc.cluster.local
+#   Port:     5432
+#   Database: solar_leads
+#   User:     app
+#   Password: kubectl get secret helix-pg-app -n database -o jsonpath='{.data.password}' | base64 -d
+#
+# See: helm/cloudbeaver/README.md — "Browsing Solar Leads"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cloudbeaver-cnpg-connection-ref
+  namespace: tools
+  labels:
+    app.kubernetes.io/name: cloudbeaver
+    app.kubernetes.io/component: reference
+  annotations:
+    note: "Reference only — not mounted into CloudBeaver. See README for manual setup."
+data:
+  connection.info: |
+    Connection Name: Solar Leads (CNPG prod)
+    Driver: PostgreSQL
+    Host: helix-pg-rw.database.svc.cluster.local
+    Port: 5432
+    Database: solar_leads
+    User: app
+    Auth: fetch from secret helix-pg-app in database namespace (.data.password)
