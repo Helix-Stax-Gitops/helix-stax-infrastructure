@@ -1,0 +1,90 @@
+# ============================================================
+# helix-chat — Helm values
+# Next.js 14 chat SPA, standalone mode, non-root container
+#
+# Namespace: ai-agents
+# Node placement: workload=platform (helix-stax-cp, heart node)
+# TLS: Cloudflare Origin CA — no cert-manager, no Let's Encrypt
+# Tunnel: helix-hub-tunnel (9ddb756e) routes chat.helixstax.net -> this service
+# ============================================================
+
+replicaCount: 1
+
+image:
+  # Harbor registry on forge node — push here via Devtron CI
+  repository: harbor.helixstax.net/helix/helix-chat
+  tag: "latest"
+  pullPolicy: Always
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 3000
+
+# -- Environment Variables --
+# NEXT_PUBLIC_* vars are baked into the client-side JS bundle at build time.
+# These values must be correct at IMAGE BUILD time, not just deploy time.
+# Update the Devtron build pipeline env vars when these change.
+env:
+  NODE_ENV: "production"
+  NEXT_PUBLIC_ZITADEL_ISSUER: "https://zitadel.helixstax.net"
+  NEXT_PUBLIC_OIDC_CLIENT_ID: "helix-chat-platform"
+  NEXT_PUBLIC_CHAT_WEBHOOK_URL: "https://n8n.helixstax.net/webhook/chat-agent/chat"
+  NEXT_PUBLIC_PUBLIC_WEBHOOK_URL: "https://n8n.helixstax.net/webhook/chat-public/chat"
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 200m
+    memory: 256Mi
+
+# -- Health Probes --
+# liveness: restart pod if app hangs
+# readiness: remove from service endpoints until warm
+livenessProbe:
+  httpGet:
+    path: /
+    port: 3000
+  initialDelaySeconds: 20
+  periodSeconds: 30
+  failureThreshold: 3
+  timeoutSeconds: 5
+
+readinessProbe:
+  httpGet:
+    path: /
+    port: 3000
+  initialDelaySeconds: 10
+  periodSeconds: 10
+  failureThreshold: 3
+  timeoutSeconds: 3
+
+# -- Node Placement --
+# Pinned to heart (helix-stax-cp) — same node as Traefik, Zitadel, monitoring
+# Avoids WireGuard latency penalty for OIDC redirect flows
+nodeSelector:
+  workload: platform
+
+tolerations: []
+affinity: {}
+
+# -- Service Account --
+serviceAccount:
+  create: true
+  name: helix-chat
+
+# -- Ingress --
+# Uses Traefik v3 IngressRoute CRD (traefik.io/v1alpha1)
+# TLS terminated by Cloudflare — no secretName needed
+# Security headers middleware applied at Traefik layer
+ingress:
+  enabled: true
+  host: chat.helixstax.net
+  entryPoint: websecure
+
+# -- Pod Disruption Budget --
+# Disabled at replicas=1 (minAvailable=1 would block drain/eviction)
+podDisruptionBudget:
+  enabled: false

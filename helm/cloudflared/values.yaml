@@ -2,6 +2,14 @@
 # cloudflared — Helm values
 # Deployed as K3s Deployment, connects outbound to Cloudflare Tunnel
 # No inbound ports required — cloudflared dials out to Cloudflare edge
+#
+# IMPORTANT: Token mode vs local config
+# When --token is passed, cloudflared fetches ingress rules from Cloudflare's
+# remote API and IGNORES the local config.yaml ingress section.
+# The ingress rules below are reflected in the remote config via:
+#   CF API: PUT /accounts/{id}/cfd_tunnel/{tunnel_id}/configurations
+# Update the remote config via the Cloudflare API whenever ingress changes.
+# The configmap.yaml is kept for reference and future credentials-file migration.
 # ============================================================
 
 replicaCount: 2
@@ -20,15 +28,54 @@ tunnel:
   secretKey: token
 
 # -- Tunnel ingress config --
-# All traffic routes to Traefik as the single ingress point.
-# Traefik then applies IngressRoute rules per service.
+# PHASE 1 (current — no Traefik yet): Direct routes to services
+# PHASE 2 (after Traefik deploy): All routes point to Traefik; Traefik handles IngressRoute CRDs
+#
+# TUNNEL ROUTING MAP (helixstax.net):
+# *.helixstax.net CNAME -> 9ddb756e-6655-4155-9630-9777a54fb5e4.cfargotunnel.com (helix-hub-tunnel)
+#
+# Current remote config (source of truth — update via Cloudflare API):
+#   platform.helixstax.net          -> http://178.156.233.12:80  (GitLab CE nginx, systemd)
+#   registry.platform.helixstax.net -> http://178.156.233.12:5050  (GitLab Registry, systemd)
+#   * (catch-all)                   -> http_status:404
+# Config version: 4 (set 2026-03-26 — migrated from Helm GitLab to systemd GitLab CE)
+#
+# ROUTING RATIONALE:
+#   GitLab CE runs as a systemd service on helix-stax-cp (178.156.233.12), port 80.
+#   cloudflared runs as a K3s pod — localhost inside the pod is the pod itself, NOT the host.
+#   To reach host services from a K3s pod, use the node IP (178.156.233.12), not localhost.
+#   Update via: bash scripts/update-cf-tunnel-gitlab.sh
+#
+# Future routing map (Phase 2 — when Traefik is deployed in kube-system or traefik ns):
+#   platform.helixstax.net          -> Traefik -> IngressRoute -> GitLab webservice
+#   grafana.helixstax.net           -> Traefik -> IngressRoute -> monitoring/monitoring-grafana:80
+#   argocd.helixstax.net            -> Traefik -> IngressRoute -> devtroncd/argocd-server:80
+#   zitadel.helixstax.net           -> Traefik -> IngressRoute -> identity/zitadel:8080
+#   registry.platform.helixstax.net -> Traefik -> IngressRoute -> gitlab/gitlab-registry:5000
+#   harbor.helixstax.net            -> Traefik -> IngressRoute -> storage/harbor-core:80
+#   minio.helixstax.net             -> Traefik -> IngressRoute -> storage/minio:9001
+#   n8n.helixstax.net               -> Traefik -> IngressRoute -> automation/n8n:5678
+#   chat.helixstax.net              -> Traefik -> IngressRoute -> comms/rocketchat:3000
+#   *.helixstax.net (catch-all)     -> Traefik -> 404
+#
+# Phase 2 remote config target (all via Traefik, adjust service name to match deploy):
+#   All hostnames -> http://traefik.kube-system.svc.cluster.local:80
+#   catch-all     -> http_status:404
 config:
   tunnel: helix-hub-tunnel
   ingress:
-    - hostname: "*.helixstax.net"
-      service: http://traefik.traefik.svc.cluster.local:80
-    - hostname: "helixstax.net"
-      service: http://traefik.traefik.svc.cluster.local:80
+    # GitLab CE systemd service on host — use node IP (not K8s DNS, not localhost)
+    # cloudflared pod reaches host services via node IP 178.156.233.12
+    - hostname: "platform.helixstax.net"
+      service: http://178.156.233.12:80
+    - hostname: "registry.platform.helixstax.net"
+      service: http://178.156.233.12:5050
+    # NOTE: Live ConfigMap (source of truth in cluster) also routes:
+    #   chat.helixstax.net    -> http://open-webui.ai.svc.cluster.local:8080
+    #   flowise.helixstax.net -> http://flowise.ai.svc.cluster.local:3000
+    #   n8n.helixstax.net     -> http://n8n.automation.svc.cluster.local:5678
+    #   postiz.helixstax.net  -> http://postiz.automation.svc.cluster.local:5000
+    #   nocodb.helixstax.net  -> http://nocodb.automation.svc.cluster.local:8080  (added 2026-04-06)
     # Catch-all — required by cloudflared (must be last)
     - service: http_status:404
 
@@ -46,6 +93,7 @@ serviceAccount:
   name: cloudflared
 
 # -- Pod settings --
+# cloudflared runs on forge (helix-stax-ai) — Germany, close to Cloudflare edge
 nodeSelector: {}
 tolerations: []
 affinity: {}

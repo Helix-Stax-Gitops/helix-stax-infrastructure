@@ -1,0 +1,12 @@
+# ============================================================
+# helix-chat — Helm chart
+# Client-facing chat UI for Helix Stax multi-tenant agent platform
+# Deployed to: ai-agents namespace on helix-stax-cp (workload=platform)
+# Domain: chat.helixstax.net via Cloudflare tunnel -> Traefik IngressRoute
+# ============================================================
+apiVersion: v2
+name: helix-chat
+description: Helix Chat — multi-tenant AI chat UI (Next.js 14, standalone mode)
+type: application
+version: 0.1.0
+appVersion: "latest"
