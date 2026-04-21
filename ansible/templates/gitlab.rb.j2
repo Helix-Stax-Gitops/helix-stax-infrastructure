@@ -210,7 +210,10 @@ gitlab_rails['backup_keep_time'] = 259200
 # ==============================================================================
 # Disabled bundled services
 # All monitoring (prometheus, exporters) is either disabled or loopback-only.
-# Mattermost, Pages, KAS, Grafana (bundled) are not used in this deployment.
+# Mattermost, Pages, KAS are not used in this deployment.
+# NOTE: grafana['enable'] was removed in GitLab 18.x — bundled Grafana was
+# fully dropped upstream. Do NOT add it back; it causes UnknownConfigOptionError
+# on reconfigure with gitlab-ce >= 18.0.
 # Disabling reduces attack surface and memory footprint.
 # ==============================================================================
 mattermost['enable'] = false
@@ -218,7 +221,6 @@ gitlab_pages['enable'] = false
 pages_nginx['enable'] = false
 gitlab_kas['enable'] = false
 alertmanager['enable'] = false
-grafana['enable'] = false
 node_exporter['enable'] = false
 redis_exporter['enable'] = false
 postgres_exporter['enable'] = false
