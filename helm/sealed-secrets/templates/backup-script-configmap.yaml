@@ -1,0 +1,236 @@
+# Sealed Secrets backup script — baked into a ConfigMap, mounted read-only
+# into the CronJob pod at /scripts/backup.sh
+#
+# Design notes (in-cluster adaptation from scripts/backup-sealed-secrets-key.sh):
+#
+#   1. kubectl: uses the pod's ServiceAccount token automatically (no kubeconfig).
+#      The pod's token is projected at /var/run/secrets/kubernetes.io/serviceaccount/
+#      and kubectl picks it up via the KUBERNETES_SERVICE_HOST env var k3s injects.
+#
+#   2. B2 upload: aws s3 cp via the B2 S3-compatible endpoint.
+#      Creds come from the sealed-secrets-backup-b2-creds Secret (env vars).
+#
+#   3. CF vault write: SKIPPED in-cluster.
+#      The secrets-vault CF Worker is read-only (GET/MCP only — no write endpoint).
+#      The CF vault backup leg must be triggered from a workstation using the
+#      manual script at scripts/backup-sealed-secrets-key.sh.
+#      See docs/runbooks/sealed-secrets-key-backup.md §CF Vault Leg.
+#
+#   4. BACKUP_STATUS ConfigMap: written in-cluster after each successful backup.
+#      The freshness-check CronJob reads this ConfigMap daily.
+#
+#   5. LAST_FAILURE ConfigMap: written if any backup leg fails.
+#
+# SAFETY RULES (enforced in script):
+#   - Key material NEVER written to stdout or logs
+#   - Temp file shredded (shred -uz) on EXIT trap
+#   - SHA256 fingerprint written to BACKUP_STATUS, not the key itself
+#   - AWS_SECRET_ACCESS_KEY never echoed
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sealed-secrets-backup-script
+  namespace: platform-sealed-secrets
+  labels:
+    app.kubernetes.io/name: sealed-secrets-backup
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: sealed-secrets
+data:
+  backup.sh: |
+    #!/usr/bin/env bash
+    # sealed-secrets-backup — in-cluster variant
+    # Backs up the sealing key to Backblaze B2 (S3-compatible endpoint).
+    # Writes BACKUP_STATUS ConfigMap on success; LAST_FAILURE ConfigMap on error.
+    #
+    # Exit codes:
+    #   0 — B2 backup verified
+    #   1 — backup failed (CronJob will register as failed)
+    set -euo pipefail
+
+    NAMESPACE="platform-sealed-secrets"
+    SECRET_LABEL="sealedsecrets.bitnami.com/sealed-secrets-key"
+    TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+    B2_BUCKET="${B2_BUCKET_NAME:-helix-apps-sealing-key-backups}"
+    B2_ENDPOINT="${B2_ENDPOINT:-https://s3.us-east-005.backblazeb2.com}"
+    B2_KEY_PREFIX="sealed-secrets-key"
+    STATUS_CM="sealed-secrets-backup-status"
+    FAILURE_CM="sealed-secrets-backup-last-failure"
+
+    # ── Logging (no secret values ever in log output) ──────────────────────────
+    log()  { echo "[$(date -u +%H:%M:%SZ)] [INFO]  $*"; }
+    warn() { echo "[$(date -u +%H:%M:%SZ)] [WARN]  $*"; }
+    err()  { echo "[$(date -u +%H:%M:%SZ)] [ERROR] $*" >&2; }
+
+    # ── Temp file — shredded on any exit ──────────────────────────────────────
+    TMPFILE=""
+    cleanup() {
+      if [[ -n "${TMPFILE}" && -f "${TMPFILE}" ]]; then
+        shred -uz "${TMPFILE}" 2>/dev/null || rm -f "${TMPFILE}"
+        log "Temp file securely wiped."
+      fi
+    }
+    trap cleanup EXIT
+
+    # ── Write failure ConfigMap and exit 1 ───────────────────────────────────
+    fail() {
+      local msg="$1"
+      err "${msg}"
+      kubectl -n "${NAMESPACE}" apply -f - <<EOF
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: ${FAILURE_CM}
+      namespace: ${NAMESPACE}
+      labels:
+        app.kubernetes.io/name: sealed-secrets-backup
+        app.kubernetes.io/component: backup-status
+    data:
+      LAST_FAILURE_TIMESTAMP: "${TIMESTAMP}"
+      LAST_FAILURE_MESSAGE: "$(echo "${msg}" | head -c 512)"
+    EOF
+      exit 1
+    }
+
+    # ── Prerequisites ─────────────────────────────────────────────────────────
+    log "=== Sealed Secrets key backup starting at ${TIMESTAMP} ==="
+
+    for cmd in kubectl aws sha256sum; do
+      if ! command -v "${cmd}" &>/dev/null; then
+        fail "Required command not found: ${cmd}"
+      fi
+    done
+
+    # Validate B2 creds are injected (values never logged)
+    if [[ -z "${AWS_ACCESS_KEY_ID:-}" || -z "${AWS_SECRET_ACCESS_KEY:-}" ]]; then
+      fail "B2 credentials not set. Check sealed-secrets-backup-b2-creds Secret."
+    fi
+
+    # ── Find sealing key ─────────────────────────────────────────────────────
+    log "Locating sealing key Secret in namespace ${NAMESPACE}..."
+
+    KEY_SECRET_NAME="$(kubectl -n "${NAMESPACE}" get secret \
+      -l "${SECRET_LABEL}" \
+      -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+
+    if [[ -z "${KEY_SECRET_NAME}" ]]; then
+      fail "Sealing key Secret not found (label: ${SECRET_LABEL}). Is the controller running?"
+    fi
+
+    log "Found sealing key Secret: ${KEY_SECRET_NAME}"
+
+    # ── Export key to temp file ───────────────────────────────────────────────
+    TMPFILE="$(mktemp /tmp/ss-key-XXXXXX.yaml)"
+    chmod 600 "${TMPFILE}"
+
+    kubectl -n "${NAMESPACE}" get secret "${KEY_SECRET_NAME}" -o yaml > "${TMPFILE}"
+
+    if ! grep -q "tls.crt" "${TMPFILE}" || ! grep -q "tls.key" "${TMPFILE}"; then
+      fail "Exported Secret is missing tls.crt or tls.key — possible corruption."
+    fi
+
+    # Compute SHA256 fingerprint (safe to log — hash of public cert portion)
+    CERT_B64="$(grep "tls.crt:" "${TMPFILE}" | awk '{print $2}' | head -1)"
+    FINGERPRINT="$(echo "${CERT_B64}" | base64 -d 2>/dev/null | sha256sum | awk '{print $1}')"
+    log "Key cert SHA256 fingerprint: ${FINGERPRINT}"
+
+    # ── Upload to B2 ─────────────────────────────────────────────────────────
+    log "Uploading to B2: s3://${B2_BUCKET}/${B2_KEY_PREFIX}/${TIMESTAMP}.yaml"
+
+    aws s3 cp "${TMPFILE}" \
+      "s3://${B2_BUCKET}/${B2_KEY_PREFIX}/${TIMESTAMP}.yaml" \
+      --endpoint-url="${B2_ENDPOINT}" \
+      --region us-east-005 \
+      --no-progress \
+      2>&1 | grep -v "upload:" || true
+
+    # Verify the object landed in B2
+    log "Verifying B2 object exists..."
+    OBJECT_SIZE="$(aws s3 ls \
+      "s3://${B2_BUCKET}/${B2_KEY_PREFIX}/${TIMESTAMP}.yaml" \
+      --endpoint-url="${B2_ENDPOINT}" \
+      --region us-east-005 \
+      2>/dev/null | awk '{print $3}' || true)"
+
+    if [[ -z "${OBJECT_SIZE}" || "${OBJECT_SIZE}" == "0" ]]; then
+      fail "B2 upload verification failed — object not found or zero bytes."
+    fi
+
+    log "B2 upload verified (${OBJECT_SIZE} bytes)."
+
+    # ── Write BACKUP_STATUS ConfigMap ────────────────────────────────────────
+    log "Writing BACKUP_STATUS ConfigMap..."
+
+    kubectl -n "${NAMESPACE}" apply -f - <<EOF
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: ${STATUS_CM}
+      namespace: ${NAMESPACE}
+      labels:
+        app.kubernetes.io/name: sealed-secrets-backup
+        app.kubernetes.io/component: backup-status
+    data:
+      LAST_SUCCESS_TIMESTAMP: "${TIMESTAMP}"
+      LAST_SUCCESS_KEY_SECRET: "${KEY_SECRET_NAME}"
+      LAST_SUCCESS_FINGERPRINT: "${FINGERPRINT}"
+      LAST_SUCCESS_B2_OBJECT: "${B2_KEY_PREFIX}/${TIMESTAMP}.yaml"
+      B2_BUCKET: "${B2_BUCKET}"
+    EOF
+
+    log "=== Backup complete. B2 object: ${B2_KEY_PREFIX}/${TIMESTAMP}.yaml ==="
+    log "NOTE: Cloudflare Secrets Vault write leg is workstation-initiated only."
+    log "      Run: bash scripts/backup-sealed-secrets-key.sh (on workstation)."
+    exit 0
+
+  freshness-check.sh: |
+    #!/usr/bin/env bash
+    # freshness-check — reads BACKUP_STATUS ConfigMap and fails if last
+    # success is >8 days old. Runs daily via a separate CronJob.
+    # A failure surfaces via kubectl events and future monitoring.
+    set -euo pipefail
+
+    NAMESPACE="platform-sealed-secrets"
+    STATUS_CM="sealed-secrets-backup-status"
+    MAX_AGE_SECONDS=$((8 * 24 * 60 * 60))   # 8 days
+
+    log()  { echo "[$(date -u +%H:%M:%SZ)] [INFO]  $*"; }
+    err()  { echo "[$(date -u +%H:%M:%SZ)] [ERROR] $*" >&2; }
+
+    log "=== Sealed Secrets backup freshness check ==="
+
+    # Read last success timestamp from ConfigMap
+    LAST_TS="$(kubectl -n "${NAMESPACE}" get configmap "${STATUS_CM}" \
+      -o jsonpath='{.data.LAST_SUCCESS_TIMESTAMP}' 2>/dev/null || true)"
+
+    if [[ -z "${LAST_TS}" ]]; then
+      err "BACKUP_STATUS ConfigMap not found or has no LAST_SUCCESS_TIMESTAMP."
+      err "This means no automated backup has succeeded yet."
+      err "Run: bash scripts/backup-sealed-secrets-key.sh on a workstation,"
+      err "or wait for the weekly CronJob to complete."
+      exit 1
+    fi
+
+    log "Last successful backup: ${LAST_TS}"
+
+    # Parse ISO8601 timestamp (e.g. 20260421T040000Z) to epoch seconds
+    # date -d understands the format if we insert separators
+    FORMATTED="$(echo "${LAST_TS}" | sed 's/\([0-9]\{4\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)T\([0-9]\{2\}\)\([0-9]\{2\}\)\([0-9]\{2\}\)Z/\1-\2-\3T\4:\5:\6Z/')"
+    LAST_EPOCH="$(date -d "${FORMATTED}" +%s 2>/dev/null || echo 0)"
+    NOW_EPOCH="$(date -u +%s)"
+    AGE_SECONDS=$(( NOW_EPOCH - LAST_EPOCH ))
+    AGE_DAYS=$(( AGE_SECONDS / 86400 ))
+
+    log "Backup age: ${AGE_DAYS} days (${AGE_SECONDS} seconds)"
+
+    if [[ "${AGE_SECONDS}" -gt "${MAX_AGE_SECONDS}" ]]; then
+      err "STALE BACKUP: last successful backup was ${AGE_DAYS} days ago."
+      err "The sealing key rotation period is 0 (disabled), but 30-day rotation"
+      err "means backups older than 8 days indicate the weekly CronJob is broken."
+      err "Check: kubectl -n ${NAMESPACE} get cronjobs"
+      err "Check: kubectl -n ${NAMESPACE} get jobs --sort-by=.metadata.creationTimestamp"
+      exit 1
+    fi
+
+    log "Backup freshness OK — ${AGE_DAYS} days old (threshold: 8 days)."
+    exit 0

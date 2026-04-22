@@ -1,0 +1,233 @@
+# Sealed Secrets key backup — weekly CronJob
+# Schedule: 0 4 * * 0 (Sundays 04:00 UTC — off-peak)
+#
+# PSS restricted compliant:
+#   runAsNonRoot: true, capabilities.drop: [ALL], no hostPath,
+#   readOnlyRootFilesystem: true (with explicit tmp emptyDir)
+#   seccompProfile: RuntimeDefault
+#
+# Resource limits per Kyverno policy: 100m/500m CPU, 128Mi/512Mi memory
+#
+# Image choice: amazon/aws-cli:2 as base with kubectl installed via initContainer.
+# The initContainer copies kubectl from bitnami/kubectl:1.32 into a shared emptyDir.
+# This keeps both images pinned to known good versions without a custom build.
+#
+# Secrets required before first run (see HANDOFF):
+#   sealed-secrets-backup-b2-creds — B2_ACCESS_KEY_ID + B2_SECRET_ACCESS_KEY
+#
+# NOTE: readOnlyRootFilesystem: true requires an emptyDir for:
+#   - /tmp         (shred writes here, aws s3 cp writes here)
+#   - /scripts     (aws-cli needs HOME, which defaults to /root — redirect via HOME=/tmp)
+#   - /root/.aws   (aws cli config dir — redirect via AWS_CONFIG_FILE)
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sealed-secrets-backup
+  namespace: platform-sealed-secrets
+  labels:
+    app.kubernetes.io/name: sealed-secrets-backup
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: sealed-secrets
+spec:
+  schedule: "0 4 * * 0"
+  timeZone: "UTC"
+  successfulJobsHistoryLimit: 4
+  failedJobsHistoryLimit: 2
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      # Hard deadline: 15 minutes (kubectl get + aws s3 cp should complete in <2 min)
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sealed-secrets-backup
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: sealed-secrets-backup
+          # Token IS needed — in-cluster kubectl uses the SA token
+          automountServiceAccountToken: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+
+          # ── initContainer: copy kubectl from bitnami/kubectl:1.32 ─────────
+          initContainers:
+            - name: copy-kubectl
+              image: bitnami/kubectl:1.32
+              imagePullPolicy: IfNotPresent
+              command:
+                - cp
+                - /opt/bitnami/kubectl/bin/kubectl
+                - /tools/kubectl
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+                seccompProfile:
+                  type: RuntimeDefault
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 100m
+                  memory: 128Mi
+              volumeMounts:
+                - name: tools
+                  mountPath: /tools
+
+          # ── Main container: aws-cli + kubectl + backup script ─────────────
+          containers:
+            - name: backup
+              image: amazon/aws-cli:2.27.0
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/bash
+                - /scripts/backup.sh
+              env:
+                # B2 S3-compatible credentials — from sealed-secrets-backup-b2-creds Secret
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: sealed-secrets-backup-b2-creds
+                      key: AWS_ACCESS_KEY_ID
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: sealed-secrets-backup-b2-creds
+                      key: AWS_SECRET_ACCESS_KEY
+                # B2 bucket name — override if needed
+                - name: B2_BUCKET_NAME
+                  value: "helix-apps-sealing-key-backups"
+                - name: B2_ENDPOINT
+                  value: "https://s3.us-east-005.backblazeb2.com"
+                # Redirect HOME and AWS config dir to writable emptyDir
+                # (required for readOnlyRootFilesystem: true)
+                - name: HOME
+                  value: /tmp
+                - name: AWS_CONFIG_FILE
+                  value: /tmp/.aws/config
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
+              securityContext:
+                runAsNonRoot: true
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+                seccompProfile:
+                  type: RuntimeDefault
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: tools
+                  mountPath: /usr/local/bin/kubectl
+                  subPath: kubectl
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+
+          volumes:
+            - name: scripts
+              configMap:
+                name: sealed-secrets-backup-script
+                defaultMode: 0550
+            - name: tools
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
+---
+# Freshness-check CronJob — runs daily, fails if last backup >8 days old.
+# Uses only kubectl (no aws-cli) — lighter than the backup job.
+# Failure surfaces via kubectl events and will trigger Prometheus alerting
+# once kube-prometheus-stack is deployed (job_failed alert).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sealed-secrets-backup-freshness-check
+  namespace: platform-sealed-secrets
+  labels:
+    app.kubernetes.io/name: sealed-secrets-backup-freshness-check
+    app.kubernetes.io/component: backup-monitoring
+    app.kubernetes.io/part-of: sealed-secrets
+spec:
+  schedule: "0 5 * * *"
+  timeZone: "UTC"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sealed-secrets-backup-freshness-check
+            app.kubernetes.io/component: backup-monitoring
+        spec:
+          restartPolicy: Never
+          serviceAccountName: sealed-secrets-backup
+          automountServiceAccountToken: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: freshness-check
+              image: bitnami/kubectl:1.32
+              imagePullPolicy: IfNotPresent
+              command:
+                - /bin/bash
+                - /scripts/freshness-check.sh
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  cpu: 100m
+                  memory: 128Mi
+              securityContext:
+                runAsNonRoot: true
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+                seccompProfile:
+                  type: RuntimeDefault
+              volumeMounts:
+                - name: scripts
+                  mountPath: /scripts
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: scripts
+              configMap:
+                name: sealed-secrets-backup-script
+                defaultMode: 0550
+            - name: tmp
+              emptyDir: {}

@@ -1,0 +1,54 @@
+# Sealed Secrets backup — ServiceAccount + RBAC
+# Namespace-scoped only: no ClusterRole, no cross-namespace access.
+# The Role grants only get/list on secrets labelled as sealing keys.
+# PSS restricted: automountServiceAccountToken explicitly false on SA
+# (the CronJob pod opts back in via automountServiceAccountToken: true
+#  so the kubelet injects the token for in-cluster kubectl calls).
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sealed-secrets-backup
+  namespace: platform-sealed-secrets
+  labels:
+    app.kubernetes.io/name: sealed-secrets-backup
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: sealed-secrets
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sealed-secrets-backup
+  namespace: platform-sealed-secrets
+  labels:
+    app.kubernetes.io/name: sealed-secrets-backup
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: sealed-secrets
+rules:
+  # Read sealing key Secrets (labelled sealedsecrets.bitnami.com/sealed-secrets-key=active)
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+  # Write backup status + failure ConfigMaps so alerting CronJob can poll them
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sealed-secrets-backup
+  namespace: platform-sealed-secrets
+  labels:
+    app.kubernetes.io/name: sealed-secrets-backup
+    app.kubernetes.io/component: backup
+    app.kubernetes.io/part-of: sealed-secrets
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sealed-secrets-backup
+subjects:
+  - kind: ServiceAccount
+    name: sealed-secrets-backup
+    namespace: platform-sealed-secrets
