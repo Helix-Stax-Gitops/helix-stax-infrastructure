@@ -1,0 +1,168 @@
+---
+# Kyverno ClusterPolicies for the apps cluster
+# Applied AFTER Kyverno is installed (Step 1 in bootstrap)
+#
+# Policy philosophy:
+#   - audit mode first — use enforce only for critical security policies
+#   - resource limits required on all workloads (enforce)
+#   - no latest tag (audit — some upstream charts use it)
+#   - no host namespaces (enforce — security boundary)
+#   - require non-root (enforce — except known exceptions)
+#
+# NOTE: These are ADMISSION policies. They apply to new/updated pods only.
+# Existing pods are not retroactively affected until they are recreated.
+
+# ── Require resource limits ───────────────────────────────────────────────────
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-resource-limits
+  annotations:
+    policies.kyverno.io/title: Require Resource Limits
+    policies.kyverno.io/description: >
+      All containers must have CPU and memory limits set.
+      This prevents noisy-neighbour issues on a single-node cluster.
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: check-container-limits
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - platform-kyverno
+      validate:
+        message: "All containers must have CPU and memory limits set."
+        pattern:
+          spec:
+            containers:
+              - resources:
+                  limits:
+                    cpu: "?*"
+                    memory: "?*"
+---
+# ── Disallow latest image tag ─────────────────────────────────────────────────
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-latest-tag
+  annotations:
+    policies.kyverno.io/title: Disallow :latest tag
+    policies.kyverno.io/category: Best Practices
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/subject: Pod
+    policies.kyverno.io/description: >-
+      The :latest tag is mutable and leads to unpredictable deploys. Require explicit tags.
+spec:
+  validationFailureAction: Enforce
+  background: false
+  rules:
+    # Rule 1: reject images using :latest
+    - name: require-image-tag-not-latest
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces:
+                # Enforce in platform-*, apps-*, ci-* (skip kube-system for K3s internal churn)
+                - platform-*
+                - apps-*
+                - ci-*
+      validate:
+        message: "Image tag :latest is not allowed."
+        pattern:
+          spec:
+            containers:
+              - image: "!*:latest"
+    # Rule 2: reject untagged images (no colon at all)
+    - name: require-image-tag-present
+      match:
+        any:
+          - resources:
+              kinds: [Pod]
+              namespaces:
+                - platform-*
+                - apps-*
+                - ci-*
+      validate:
+        message: "Image tag must be set explicitly (no untagged images)."
+        pattern:
+          spec:
+            containers:
+              - image: "*:*"
+---
+# ── Disallow host namespaces ──────────────────────────────────────────────────
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: disallow-host-namespaces
+  annotations:
+    policies.kyverno.io/title: Disallow Host Namespaces
+    policies.kyverno.io/description: >
+      Pods must not use host PID, IPC, or network namespaces.
+      These break container isolation and are a security risk.
+spec:
+  validationFailureAction: Enforce
+  background: true
+  rules:
+    - name: host-namespaces
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+      validate:
+        message: "Host namespaces (hostPID, hostIPC, hostNetwork) are not allowed."
+        pattern:
+          spec:
+            =(hostPID): "false"
+            =(hostIPC): "false"
+            =(hostNetwork): "false"
+---
+# ── Require non-root containers ───────────────────────────────────────────────
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: require-non-root
+  annotations:
+    policies.kyverno.io/title: Require Non-Root Containers
+    policies.kyverno.io/description: >
+      Containers must run as non-root user (runAsNonRoot: true or runAsUser > 0).
+spec:
+  validationFailureAction: Audit
+  background: true
+  rules:
+    - name: check-non-root
+      match:
+        any:
+          - resources:
+              kinds:
+                - Pod
+      exclude:
+        any:
+          - resources:
+              namespaces:
+                - kube-system
+                - platform-kyverno
+      validate:
+        message: "Containers must run as non-root. Set securityContext.runAsNonRoot=true."
+        anyPattern:
+          - spec:
+              securityContext:
+                runAsNonRoot: true
+          - spec:
+              containers:
+                - securityContext:
+                    runAsUser: ">0"

@@ -1,0 +1,135 @@
+# SearXNG — privacy-respecting meta search engine
+# Namespace: ai
+# NodeSelector: helix-stax-ai (forge)
+# Service: ClusterIP only — internal access from n8n
+# n8n accesses at: http://searxng.ai.svc.cluster.local:8080
+#
+# Apply:
+#   kubectl apply -f k8s/ai/searxng.yaml
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: searxng-config
+  namespace: ai
+  labels:
+    app: searxng
+data:
+  settings.yml: |
+    use_default_settings: true
+    general:
+      debug: false
+      instance_name: "Helix Stax Search"
+    server:
+      secret_key: ""  # populated via env var SEARXNG_SECRET
+      bind_address: "0.0.0.0"
+      port: 8080
+      base_url: false
+      image_proxy: false
+    ui:
+      static_use_hash: true
+    search:
+      safe_search: 0
+      autocomplete: ""
+      default_lang: "en"
+      formats:
+        - html
+        - json
+    engines:
+      - name: bing
+        engine: bing
+        shortcut: bi
+      - name: duckduckgo
+        engine: duckduckgo
+        shortcut: ddg
+      - name: google
+        engine: google
+        shortcut: g
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: searxng
+  namespace: ai
+  labels:
+    app: searxng
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: searxng
+  template:
+    metadata:
+      labels:
+        app: searxng
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: helix-stax-ai
+      securityContext:
+        runAsNonRoot: false  # searxng/searxng runs as root in default image
+      containers:
+        - name: searxng
+          image: searxng/searxng:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: SEARXNG_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: searxng-secret
+                  key: secret-key
+            - name: SEARXNG_BASE_URL
+              value: "http://searxng.ai.svc.cluster.local:8080/"
+            # Override K8s service env injection: K8s injects SEARXNG_PORT=tcp://ClusterIP:8080
+            # which SearXNG tries to parse as an integer and fails. Explicit value wins.
+            - name: SEARXNG_PORT
+              value: "8080"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: searxng-config
+              mountPath: /etc/searxng/settings.yml
+              subPath: settings.yml
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: searxng-config
+          configMap:
+            name: searxng-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: searxng
+  namespace: ai
+  labels:
+    app: searxng
+spec:
+  type: ClusterIP
+  selector:
+    app: searxng
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
