@@ -99,3 +99,39 @@ unset STORED
 # Cleanup
 shred -u /tmp/new-admin.$$ /tmp/stored.sha /tmp/expected.sha 2>/dev/null || rm -f /tmp/new-admin.$$ /tmp/stored.sha /tmp/expected.sha
 ```
+
+---
+
+## 2026-04-22: CLOUDFLARE_TOKEN_ADMIN rotation attempt v2 — blocked (platform constraint)
+
+**Credential**: CLOUDFLARE_TOKEN_ADMIN
+**Reason**: Same exposure event as above (cfat_ prefix token leaked in transcript). Prior rotation
+was based on wrong assumption that admin token was invalid. This attempt confirmed admin token IS
+active and working.
+**Findings from this attempt**:
+- Token ID `e43101ee24676fea58d5ffa6c2d5134c` (vault entry) confirmed active — fetched from vault
+  via cloudflared JWT, used to read token policies from `/accounts/{id}/tokens/{id}` successfully.
+- Token has 249 permission groups scoped to `com.cloudflare.api.account.*` (full account).
+- cfat_ prefix = Account API Token. Correct verify endpoint is `/accounts/{id}/tokens/verify`,
+  NOT `/user/tokens/verify`. This is a critical distinction — user tokens use /user/tokens/verify.
+- API self-rotation blocked by Cloudflare error 1001: "sub-token is not allowed to have permissions
+  to manage other tokens". This is a hard CF platform security constraint, not a scope gap.
+- Confirmed: minting a token that EXCLUDES `Account API Tokens Write/Read` succeeds via API.
+  Minting with those permissions included always fails regardless of the minting token's scope.
+- Conclusion: Full-permission admin token rotation REQUIRES Cloudflare Dashboard (web UI).
+  No workaround exists via API. This is intentional Cloudflare security design.
+
+**Current token status**: ACTIVE and operational. No emergency — token in vault works.
+**Required action**: Manual Dashboard rotation at next maintenance window.
+**Old token**: Revoke after new token is verified working in vault.
+
+### IMPORTANT: Verify Endpoint Correction for cfat_ Tokens
+
+Tokens with `cfat_` prefix are Account API Tokens. Use account-level verify endpoint:
+```
+GET https://api.cloudflare.com/client/v4/accounts/{account_id}/tokens/verify
+```
+NOT the user-level endpoint (`/user/tokens/verify`) — that returns 401 for cfat_ tokens.
+
+The vault update command above (from prior entry) uses `/user/tokens/verify` — update it when
+performing the actual rotation.

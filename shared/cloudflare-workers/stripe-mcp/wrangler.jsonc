@@ -1,0 +1,50 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "stripe-mcp",
+  "account_id": "57046d4890f574ed90c545f51acb67d8",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-03-10",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    // Disable observability to prevent Stripe key or request bodies leaking into logs.
+    "enabled": false
+  },
+
+  // ─── Secrets Store Bindings ────────────────────────────────────────────────
+  //
+  // DEPLOY CHECKLIST — all three secrets must exist in the vault BEFORE deploying.
+  // Create them in the CF Secrets Store Dashboard:
+  //   Dashboard → Workers & Pages → Store (76b8b700e1a544659920dc3a843f9626) → Add Secret
+  //
+  //   Name                      Notes
+  //   ─────────────────────────────────────────────────────────────────────────
+  //   STRIPE_SECRET_KEY         sk_test_... (test) or sk_live_... (live)
+  //   MCP_AUTH_TOKEN            Reuse the existing shared MCP bearer token
+  //   STRIPE_RESTRICTED_KEY     Optional: a restricted key with narrower permissions
+  //
+  // TODO: STRIPE_SECRET_KEY must exist in vault before deploy.
+  //       Run: npx wrangler deploy  (from this directory, with CLOUDFLARE_API_TOKEN set)
+  //
+  "secrets_store_secrets": [
+    // Stripe secret key — sk_test_... during development, sk_live_... in production.
+    // Start with test mode. Switch to live only after end-to-end validation.
+    {
+      "binding": "STRIPE_SECRET_KEY",
+      "store_id": "76b8b700e1a544659920dc3a843f9626",
+      "secret_name": "STRIPE_SECRET_KEY"
+    },
+    // Shared MCP bearer token — same token used by secrets-vault and mcp-clickup.
+    // Clients must send: Authorization: Bearer <MCP_AUTH_TOKEN>
+    {
+      "binding": "MCP_AUTH_TOKEN",
+      "store_id": "76b8b700e1a544659920dc3a843f9626",
+      "secret_name": "MCP_AUTH_TOKEN"
+    }
+    // Optional: add STRIPE_RESTRICTED_KEY once narrower permissions are scoped
+    // {
+    //   "binding": "STRIPE_RESTRICTED_KEY",
+    //   "store_id": "76b8b700e1a544659920dc3a843f9626",
+    //   "secret_name": "STRIPE_RESTRICTED_KEY"
+    // }
+  ]
+}
