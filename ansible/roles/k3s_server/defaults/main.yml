@@ -24,9 +24,26 @@ k3s_flannel_backend: vxlan
 # Kubeconfig permissions (restrictive — root only)
 k3s_write_kubeconfig_mode: "0600"
 
-# Etcd snapshot configuration
-k3s_etcd_snapshot_cron: "0 */6 * * *"
+# Etcd snapshot schedule + retention (applies to both local and S3 targets)
+k3s_etcd_snapshot_schedule_cron: "0 */6 * * *"
 k3s_etcd_snapshot_retention: 5
+
+# ---------------------------------------------------------------------------
+# Etcd S3 snapshot — Backblaze B2 offsite backup
+# ---------------------------------------------------------------------------
+# Disabled by default. Enable by passing:
+#   -e k3s_etcd_s3_enabled=true
+# Credentials come from environment variables at playbook run time.
+# NEVER hardcode credentials here.
+# Set B2_ETCD_ACCESS_KEY and B2_ETCD_SECRET_KEY before running
+# ansible/playbooks/k3s-enable-etcd-s3.yml.
+# ---------------------------------------------------------------------------
+k3s_etcd_s3_enabled: false
+k3s_etcd_s3_bucket: helix-stax-etcd-snapshots
+k3s_etcd_s3_endpoint: s3.us-east-005.backblazeb2.com
+k3s_etcd_s3_region: us-east-005
+k3s_etcd_s3_access_key: "{{ lookup('env', 'B2_ETCD_ACCESS_KEY') }}"
+k3s_etcd_s3_secret_key: "{{ lookup('env', 'B2_ETCD_SECRET_KEY') }}"
 
 # Enable secrets encryption at rest
 k3s_secrets_encryption: true

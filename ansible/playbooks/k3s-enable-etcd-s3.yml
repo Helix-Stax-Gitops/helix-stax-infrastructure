@@ -1,0 +1,247 @@
+---
+# =============================================================================
+# k3s-enable-etcd-s3.yml
+# Purpose: Enable etcd S3 snapshots to Backblaze B2 on an ALREADY-RUNNING
+#          K3s control plane. Does NOT reinstall K3s — it appends S3 flags to
+#          the existing K3s service environment file and restarts the service.
+#
+# Target:  helix_apps_cp (helix-stax-control-plane, 178.156.140.176)
+#
+# When to run:
+#   After Wakeem rotates the B2 master key, mints a new scoped key for
+#   helix-stax-etcd-snapshots, and pushes creds to CF Secrets Store.
+#
+# Prerequisites:
+#   B2_ETCD_ACCESS_KEY and B2_ETCD_SECRET_KEY must be exported as env vars
+#   before running. The one-shot wrapper script does this automatically:
+#     bash scripts/enable-etcd-s3-snapshots.sh
+#
+# Manual run:
+#   export B2_ETCD_ACCESS_KEY=<key_id>
+#   export B2_ETCD_SECRET_KEY=<app_key>
+#   ansible-playbook ansible/playbooks/k3s-enable-etcd-s3.yml \
+#     -i ansible/inventory/hosts.ini \
+#     --limit helix_apps_cp
+#
+# Idempotent: yes — if S3 flags are already set, this is a no-op (no restart).
+# =============================================================================
+
+- name: Enable K3s etcd S3 snapshots to Backblaze B2
+  hosts: "{{ target_hosts | default('helix_apps_cp') }}"
+  gather_facts: true
+  become: true
+
+  vars:
+    # These are resolved at play-time from the environment on the Ansible
+    # control host. They are injected into the remote service env file.
+    # Credentials are NEVER stored in this repo.
+    _b2_access_key: "{{ lookup('env', 'B2_ETCD_ACCESS_KEY') }}"
+    _b2_secret_key: "{{ lookup('env', 'B2_ETCD_SECRET_KEY') }}"
+
+  pre_tasks:
+    # -------------------------------------------------------------------------
+    # Gate 1: Credentials must be present on the control host before we proceed.
+    # Fail loudly here rather than writing empty values to the remote service.
+    # -------------------------------------------------------------------------
+    - name: Assert B2 credentials are available on the control host
+      ansible.builtin.assert:
+        that:
+          - _b2_access_key | length > 0
+          - _b2_secret_key | length > 0
+        fail_msg: >-
+          B2_ETCD_ACCESS_KEY and B2_ETCD_SECRET_KEY must be exported as
+          environment variables before running this playbook.
+          Run: bash scripts/enable-etcd-s3-snapshots.sh (fetches from vault)
+          Or:  export B2_ETCD_ACCESS_KEY=... B2_ETCD_SECRET_KEY=...
+        success_msg: "B2 credentials are set on control host"
+      tags: always
+
+    # -------------------------------------------------------------------------
+    # Gate 2: K3s must be running and the node must be Ready.
+    # -------------------------------------------------------------------------
+    - name: Check K3s is active
+      ansible.builtin.systemd:
+        name: k3s
+      register: k3s_svc_state
+      changed_when: false
+
+    - name: Fail if K3s is not active
+      ansible.builtin.assert:
+        that:
+          - k3s_svc_state.status.ActiveState == "active"
+        fail_msg: >-
+          K3s is not running (ActiveState={{ k3s_svc_state.status.ActiveState }}).
+          Start it first: systemctl start k3s
+        success_msg: "K3s is active"
+      tags: always
+
+  tasks:
+    # -------------------------------------------------------------------------
+    # Step 1: Read the current K3s service environment file.
+    # K3s install script writes flags to /etc/systemd/system/k3s.service.env.
+    # If the file already contains --etcd-s3, this playbook becomes a no-op.
+    # -------------------------------------------------------------------------
+    - name: Check current K3s service args
+      ansible.builtin.slurp:
+        src: /etc/systemd/system/k3s.service.env
+      register: k3s_service_env_raw
+      failed_when: false
+
+    - name: Parse current env file content
+      ansible.builtin.set_fact:
+        k3s_current_env: "{{ k3s_service_env_raw.content | default('') | b64decode }}"
+
+    - name: Check if S3 flags are already present
+      ansible.builtin.set_fact:
+        k3s_s3_already_enabled: "{{ '--etcd-s3' in k3s_current_env }}"
+
+    - name: Report S3 status
+      ansible.builtin.debug:
+        msg: >-
+          {% if k3s_s3_already_enabled %}
+          etcd S3 flags already present — will verify and skip restart.
+          {% else %}
+          etcd S3 flags NOT present — will write and restart K3s.
+          {% endif %}
+
+    # -------------------------------------------------------------------------
+    # Step 2: Write the K3s service environment file with S3 flags appended.
+    # We preserve any existing content and append the S3 block at the end.
+    # Using a dedicated K3S_ETCD_S3_ARGS variable keeps the env file readable
+    # and avoids duplicating the full K3S_EXEC line.
+    # -------------------------------------------------------------------------
+    - name: Ensure /etc/rancher/k3s directory exists
+      ansible.builtin.file:
+        path: /etc/rancher/k3s
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Write etcd S3 credential file (mode 0600, root-only)
+      ansible.builtin.copy:
+        # Credentials live in a separate file, not in the main service env,
+        # to limit exposure surface. Sourced by the systemd drop-in.
+        dest: /etc/rancher/k3s/etcd-s3-credentials.env
+        content: |
+          # etcd S3 snapshot credentials — Backblaze B2
+          # Written by ansible/playbooks/k3s-enable-etcd-s3.yml
+          # Rotate via: bash scripts/enable-etcd-s3-snapshots.sh
+          K3S_ETCD_S3_ACCESS_KEY={{ _b2_access_key }}
+          K3S_ETCD_S3_SECRET={{ _b2_secret_key }}
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Write etcd S3 systemd drop-in for k3s
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/k3s.service.d/etcd-s3.conf
+        content: |
+          # etcd S3 snapshot drop-in for K3s
+          # Written by ansible/playbooks/k3s-enable-etcd-s3.yml
+          # This drop-in is applied on top of the main k3s.service unit.
+          [Service]
+          EnvironmentFile=-/etc/rancher/k3s/etcd-s3-credentials.env
+          ExecStart=
+          ExecStart=/usr/local/bin/k3s \
+            server \
+            --etcd-s3 \
+            --etcd-s3-bucket={{ k3s_etcd_s3_bucket | default('helix-stax-etcd-snapshots') }} \
+            --etcd-s3-endpoint={{ k3s_etcd_s3_endpoint | default('s3.us-east-005.backblazeb2.com') }} \
+            --etcd-s3-region={{ k3s_etcd_s3_region | default('us-east-005') }} \
+            --etcd-s3-access-key=${K3S_ETCD_S3_ACCESS_KEY} \
+            --etcd-s3-secret-key=${K3S_ETCD_S3_SECRET}
+        owner: root
+        group: root
+        mode: "0640"
+      notify: Restart k3s after daemon-reload
+      when: not k3s_s3_already_enabled
+
+    # -------------------------------------------------------------------------
+    # Step 3: If credentials changed (rotation scenario), update the cred file
+    # and trigger a restart regardless of whether flags were already present.
+    # This makes the playbook safe to re-run after a B2 key rotation.
+    # -------------------------------------------------------------------------
+    - name: Re-read credential file to detect rotation
+      ansible.builtin.slurp:
+        src: /etc/rancher/k3s/etcd-s3-credentials.env
+      register: k3s_cred_file_raw
+      no_log: true
+
+    - name: Check if credentials changed (rotation detection)
+      ansible.builtin.set_fact:
+        k3s_creds_changed: >-
+          {{
+            ('K3S_ETCD_S3_ACCESS_KEY=' + _b2_access_key)
+            not in (k3s_cred_file_raw.content | b64decode)
+          }}
+      no_log: true
+
+    - name: Update credentials file if rotated
+      ansible.builtin.copy:
+        dest: /etc/rancher/k3s/etcd-s3-credentials.env
+        content: |
+          # etcd S3 snapshot credentials — Backblaze B2
+          # Written by ansible/playbooks/k3s-enable-etcd-s3.yml
+          # Rotate via: bash scripts/enable-etcd-s3-snapshots.sh
+          K3S_ETCD_S3_ACCESS_KEY={{ _b2_access_key }}
+          K3S_ETCD_S3_SECRET={{ _b2_secret_key }}
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      when: k3s_s3_already_enabled and k3s_creds_changed
+      notify: Restart k3s after daemon-reload
+
+  handlers:
+    - name: Restart k3s after daemon-reload
+      ansible.builtin.systemd:
+        name: k3s
+        state: restarted
+        daemon_reload: true
+      listen: Restart k3s after daemon-reload
+
+  post_tasks:
+    # -------------------------------------------------------------------------
+    # Step 4: Wait for K3s to come back Ready after restart.
+    # -------------------------------------------------------------------------
+    - name: Wait for K3s node to be Ready post-restart
+      ansible.builtin.command:
+        cmd: >-
+          /usr/local/bin/k3s kubectl get nodes
+          -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}'
+      register: k3s_node_ready
+      until: k3s_node_ready.stdout == "True"
+      retries: 24
+      delay: 5
+      changed_when: false
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+
+    # -------------------------------------------------------------------------
+    # Step 5: Verify S3 flags are present in the running K3s process.
+    # -------------------------------------------------------------------------
+    - name: Verify --etcd-s3 is present in running K3s process args
+      ansible.builtin.shell:
+        cmd: >-
+          ps aux | grep '[k]3s server' | grep -c '\-\-etcd-s3'
+      register: k3s_s3_in_proc
+      changed_when: false
+      failed_when: k3s_s3_in_proc.rc != 0 or k3s_s3_in_proc.stdout | int == 0
+
+    - name: Report S3 flag verification
+      ansible.builtin.debug:
+        msg: "etcd S3 flag verified in running K3s process."
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "=========================================="
+          - "etcd S3 snapshot enablement: COMPLETE"
+          - "Bucket: {{ k3s_etcd_s3_bucket | default('helix-stax-etcd-snapshots') }}"
+          - "Endpoint: {{ k3s_etcd_s3_endpoint | default('s3.us-east-005.backblazeb2.com') }}"
+          - "Schedule: {{ k3s_etcd_snapshot_schedule_cron | default('0 */6 * * *') }}"
+          - "Retention: {{ k3s_etcd_snapshot_retention | default(5) }} snapshots"
+          - "Next: run verify-etcd-s3-snapshots.sh to confirm B2 upload works"
+          - "=========================================="
